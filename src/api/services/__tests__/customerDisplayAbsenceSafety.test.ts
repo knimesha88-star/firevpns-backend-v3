@@ -127,12 +127,14 @@ const createMockCustomerDb = (seed: {
   vpn_configs?: any[];
   orders?: any[];
   profiles?: any[];
+  vpn_entitlement_grants?: any[];
 }) => {
   const state = {
     vpn_accounts: (seed.vpn_accounts || []).map((r) => ({ ...r })),
     vpn_configs: (seed.vpn_configs || []).map((r) => ({ ...r })),
     orders: (seed.orders || []).map((r) => ({ ...r })),
     profiles: (seed.profiles || []).map((r) => ({ ...r })),
+    vpn_entitlement_grants: (seed.vpn_entitlement_grants || []).map((r) => ({ ...r })),
     writes: [] as Array<{ table: string; op: string; payload: any }>,
   };
 
@@ -1439,4 +1441,1111 @@ test('Scenario 12: Renewal dropdown fallback protects against previously verifie
 
   clearCustomerPanelAbsenceObservations();
 });
+
+// ============================================================================
+// FIREVPNs V5.4.4 — Rejected Configuration Lifecycle Safety Regression Suite
+// ============================================================================
+
+const OTHER_PANEL_ID = computePanelIdentity('https://other-panel.firevpn.example:2053/subpath');
+const REJ_V544_UUID_1 = 'a1111111-2222-4333-8444-555555555501';
+const REJ_V544_UUID_2 = 'a1111111-2222-4333-8444-555555555502';
+const REJ_V544_UUID_OTHER = 'a1111111-2222-4333-8444-555555555599';
+
+const assertRejectedCardRedacted = (cfg: any, forbiddenUuid: string) => {
+  assert.equal(cfg.isRejected, true);
+  assert.equal(cfg.status, 'Disabled');
+  assert.equal(cfg.enable, false);
+  assert.equal(cfg.enableStatus, false);
+  assert.equal(cfg.actionsDisabled, true);
+  assert.equal(cfg.paymentStatus, 'Rejected');
+  assert.equal(cfg.uuid, '');
+  assert.equal(cfg.configUrl, '');
+  assert.equal(cfg.vlessUrl, null);
+  assert.equal(cfg.subscriptionUrl, null);
+  assert.equal(cfg.serverAddress, '');
+  assert.equal(cfg.port, null);
+  assert.equal(cfg.trafficResetEligible, false);
+  const serialized = JSON.stringify(cfg).toLowerCase();
+  assert.equal(serialized.includes(forbiddenUuid.toLowerCase()), false, 'Redacted rejected card must never leak UUID');
+  assert.equal(serialized.includes('vless://'), false, 'Redacted rejected card must never leak VLESS URI');
+};
+
+test('V5.4.4-1: Rejected client still present in 3X-UI (disabled OR manually re-enabled) remains visible as Payment Rejected with strict credential redaction', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  for (const clientEnable of [false, true]) {
+    const db = createMockCustomerDb({
+      vpn_accounts: [
+        {
+          id: 'acc-rej-present',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_1,
+          order_id: 'ord-rej-present',
+          inbound_id: 7,
+          remark: 'rej-present',
+          package_name: 'Dialog Unlimited',
+          vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-present`,
+          expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+          status: 'disabled',
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-rej-present',
+          order_id: 'ORD-REJ-PRESENT',
+          customer_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          client_uuid: REJ_V544_UUID_1,
+          inbound_id: 7,
+          panel_identity: PANEL_ID,
+          package_name: 'Dialog Unlimited',
+          status: 'rejected',
+          payment_status: 'rejected',
+          rejection_reason: 'Unverified receipt',
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+    });
+
+    const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () =>
+        makeUncachedListResult([
+          makeInbound(7, [{ id: REJ_V544_UUID_1, email: 'rej-present', enable: clientEnable }]),
+        ]),
+    });
+
+    assert.equal(result.configs.length, 1);
+    const rejCfg = result.configs[0];
+    assertRejectedCardRedacted(rejCfg, REJ_V544_UUID_1);
+    assert.equal(rejCfg.panelStatusVerified, true);
+    assert.equal(rejCfg.panelWideAbsentVerified, false);
+    assert.equal(rejCfg.panelAbsenceClassification, null);
+    assert.equal(rejCfg.panelProvenanceVerified, true);
+    assert.equal(rejCfg.rejectionReason, 'Unverified receipt');
+    assert.equal(db.state.writes.length, 0);
+  }
+});
+
+test('V5.4.4-2: Rejected client moved to another inbound is discovered across all inbounds and remains visible as Payment Rejected', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  const db = createMockCustomerDb({
+    vpn_accounts: [
+      {
+        id: 'acc-rej-moved',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REJ_V544_UUID_1,
+        order_id: 'ord-rej-moved',
+        inbound_id: 7,
+        remark: 'rej-moved',
+        package_name: 'Router Unlimited',
+        vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-moved`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'disabled',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    orders: [
+      {
+        id: 'ord-rej-moved',
+        order_id: 'ORD-REJ-MOVED',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REJ_V544_UUID_1,
+        inbound_id: 7,
+        panel_identity: PANEL_ID,
+        package_name: 'Router Unlimited',
+        status: 'rejected',
+        rejection_reason: 'Duplicate slip',
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+  });
+
+  const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    // Client is NOT on original inbound 7; it was moved to inbound 22
+    fetchUncachedLiveInboundsListFn: async () =>
+      makeUncachedListResult([
+        makeInbound(7, []),
+        makeInbound(22, [{ id: REJ_V544_UUID_1, email: 'rej-moved', enable: false }]),
+      ]),
+  });
+
+  assert.equal(result.configs.length, 1);
+  assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_1);
+  assert.equal(result.configs[0].panelStatusVerified, true);
+  assert.equal(result.configs[0].panelAbsenceClassification, null);
+  assert.equal(db.state.writes.length, 0);
+});
+
+test('V5.4.4-3: DB-confirmed deleted rejected client is permanently excluded and cannot be resurrected from orders while order history stays untouched', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  let fullPanelCalls = 0;
+  const db = createMockCustomerDb({
+    vpn_accounts: [
+      {
+        id: 'acc-rej-deleted',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REJ_V544_UUID_1,
+        order_id: 'ord-rej-del-1',
+        inbound_id: 7,
+        remark: 'rej-deleted',
+        package_name: 'Dialog Unlimited',
+        vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-deleted`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'deleted',
+        deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    orders: [
+      {
+        id: 'ord-rej-del-1',
+        order_id: 'ORD-REJ-DEL-1',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REJ_V544_UUID_1,
+        inbound_id: 7,
+        panel_identity: PANEL_ID,
+        package_name: 'Dialog Unlimited',
+        status: 'rejected',
+        payment_status: 'rejected',
+        rejection_reason: 'Fake slip',
+        receipt_url: 'https://storage.example/slip-1.jpg',
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+  });
+
+  const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    fetchUncachedLiveInboundsListFn: async () => {
+      fullPanelCalls += 1;
+      return makeUncachedListResult([makeInbound(7, [])]);
+    },
+  });
+
+  assert.equal(result.configs.length, 0, 'DB-confirmed deleted rejected order must NOT be resurrected from orders');
+  assert.ok(result.deletedUuids.includes(REJ_V544_UUID_1));
+  assert.ok(result.deletedOrderIds.includes('ord-rej-del-1'));
+  assert.ok(result.deletedOrderIds.includes('ORD-REJ-DEL-1'));
+  assert.ok(result.deletedOrderIds.includes('rejected-ord-rej-del-1'));
+  assert.equal(fullPanelCalls, 0, 'DB-confirmed deleted rejected record does not need an extra panel-wide fetch');
+  // Order record, receipt, and rejection reason remain completely preserved in DB
+  assert.equal(db.state.writes.length, 0);
+  assert.equal(db.state.orders[0].status, 'rejected');
+  assert.equal(db.state.orders[0].rejection_reason, 'Fake slip');
+  assert.equal(db.state.orders[0].receipt_url, 'https://storage.example/slip-1.jpg');
+});
+
+test('V5.4.4-4: Verified panel-wide absence with matching provenance hides rejected config reversibly (zero DB writes, NOT a permanent deletion tombstone) and reuses single full-panel read', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  let fullPanelCalls = 0;
+  const db = createMockCustomerDb({
+    vpn_accounts: [
+      {
+        id: 'acc-rej-provenance-absent',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REJ_V544_UUID_1,
+        order_id: 'ord-rej-prov-abs',
+        inbound_id: 7,
+        remark: 'rej-prov-abs',
+        package_name: 'Dialog Unlimited',
+        vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-prov-abs`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'disabled',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    orders: [
+      {
+        id: 'ord-rej-prov-abs',
+        order_id: 'ORD-REJ-PROV-ABS',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REJ_V544_UUID_1,
+        inbound_id: 7,
+        panel_identity: PANEL_ID,
+        package_name: 'Dialog Unlimited',
+        status: 'rejected',
+        rejection_reason: 'Payment reversed',
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+  });
+
+  // Rejected-only customer account (0 active configs): triggers exactly ONE panel-wide read
+  const absentRes = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    fetchUncachedLiveInboundsListFn: async () => {
+      fullPanelCalls += 1;
+      return makeUncachedListResult([makeInbound(7, []), makeInbound(8, [])]);
+    },
+  });
+
+  assert.equal(fullPanelCalls, 1, 'Rejected-only customer account must trigger exactly one authoritative panel-wide read');
+  assert.equal(absentRes.configs.length, 0, 'Provenance-verified panel-wide absent rejected config must be hidden from customer lists');
+  assert.equal(absentRes.deletedUuids.includes(REJ_V544_UUID_1), false, 'Single absence observation must NOT become a permanent deletion tombstone');
+  assert.equal(absentRes.deletedOrderIds.length, 0, 'Single absence observation must NOT emit deletedOrderIds tombstone');
+  assert.equal(db.state.writes.length, 0, 'Must perform zero database writes');
+
+  // Restored rejected client: when authoritative live presence is later verified, returns as Payment Rejected (NEVER Active)
+  const restoredRes = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    fetchUncachedLiveInboundsListFn: async () =>
+      makeUncachedListResult([
+        makeInbound(7, [{ id: REJ_V544_UUID_1, email: 'rej-prov-abs', enable: true }]),
+        makeInbound(8, []),
+      ]),
+  });
+
+  assert.equal(restoredRes.configs.length, 1, 'Restored rejected client must automatically return once live presence is verified');
+  assertRejectedCardRedacted(restoredRes.configs[0], REJ_V544_UUID_1);
+  assert.equal(restoredRes.configs[0].status, 'Disabled', 'Restored rejected client must NEVER return as Active');
+  assert.equal(restoredRes.configs[0].panelStatusVerified, true);
+  assert.equal(db.state.writes.length, 0);
+});
+
+test('V5.4.4-5: Legacy rejected config missing panel_identity remains inside Rejected Configurations with unverified-provenance classification (NOT falsely deleted)', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  const db = createMockCustomerDb({
+    vpn_accounts: [
+      {
+        id: 'acc-rej-legacy',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REJ_V544_UUID_1,
+        order_id: 'ord-rej-legacy',
+        inbound_id: 7,
+        remark: 'rej-legacy',
+        package_name: 'Zoom Package',
+        vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-legacy`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'rejected',
+        // Legacy record: panel_identity is missing / null
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    orders: [
+      {
+        id: 'ord-rej-legacy',
+        order_id: 'ORD-REJ-LEGACY',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REJ_V544_UUID_1,
+        inbound_id: 7,
+        package_name: 'Zoom Package',
+        status: 'rejected',
+        rejection_reason: 'Old slip rejected',
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+  });
+
+  const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    fetchUncachedLiveInboundsListFn: async () => makeUncachedListResult([makeInbound(7, [])]),
+  });
+
+  assert.equal(result.configs.length, 1);
+  const rejCfg = result.configs[0];
+  assertRejectedCardRedacted(rejCfg, REJ_V544_UUID_1);
+  assert.equal(rejCfg.panelWideAbsentVerified, false);
+  assert.equal(rejCfg.panelProvenanceVerified, false);
+  assert.equal(rejCfg.panelAbsenceClassification, 'absent_from_current_panel_unverified_provenance');
+  assert.equal(result.deletedUuids.includes(REJ_V544_UUID_1), false);
+  assert.equal(result.deletedOrderIds.length, 0);
+
+  const partitioned = partitionUsableAndHistoricalVpnConfigs(result.configs);
+  assert.equal(partitioned.usableConfigs.length, 0);
+  assert.equal(partitioned.historicalAbsentConfigs.length, 0);
+  assert.equal(partitioned.rejectedConfigs.length, 1, 'Legacy unverified-provenance rejected config must stay in Rejected Configurations');
+});
+
+test('V5.4.4-6: Conflicting UUID, owner, order association, malformed UUID, or conflicting panel_identity fails safe and preserves rejected card', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  const cases: Array<{ name: string; seed: Parameters<typeof createMockCustomerDb>[0] }> = [
+    {
+      name: 'conflicting UUID between order and vpn_accounts',
+      seed: {
+        vpn_accounts: [
+          {
+            id: 'acc-conflict-uuid',
+            user_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            uuid: REJ_V544_UUID_2,
+            order_id: 'ord-c-uuid',
+            inbound_id: 7,
+            status: 'deleted',
+            deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+            panel_identity: PANEL_ID,
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+        orders: [
+          {
+            id: 'ord-c-uuid',
+            order_id: 'ORD-C-UUID',
+            customer_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            client_uuid: REJ_V544_UUID_1,
+            inbound_id: 7,
+            panel_identity: PANEL_ID,
+            package_name: 'Dialog Unlimited',
+            status: 'rejected',
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+      },
+    },
+    {
+      name: 'conflicting panel_identity across linked records',
+      seed: {
+        vpn_accounts: [
+          {
+            id: 'acc-conflict-panel',
+            user_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            uuid: REJ_V544_UUID_1,
+            order_id: 'ord-c-panel',
+            inbound_id: 7,
+            status: 'disabled',
+            panel_identity: OTHER_PANEL_ID,
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+        orders: [
+          {
+            id: 'ord-c-panel',
+            order_id: 'ORD-C-PANEL',
+            customer_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            client_uuid: REJ_V544_UUID_1,
+            inbound_id: 7,
+            panel_identity: PANEL_ID,
+            package_name: 'Dialog Unlimited',
+            status: 'rejected',
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+      },
+    },
+    {
+      name: 'conflicting owner UID on linked vpn_configs row',
+      seed: {
+        vpn_configs: [
+          {
+            id: 'cfg-conflict-owner',
+            customer_uid: CUSTOMER_ID,
+            user_id: 'other-customer-uid-999',
+            uuid: REJ_V544_UUID_1,
+            order_id: 'ord-c-owner',
+            inbound_id: 7,
+            status: 'deleted',
+            deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+            panel_identity: PANEL_ID,
+          },
+        ],
+        orders: [
+          {
+            id: 'ord-c-owner',
+            order_id: 'ORD-C-OWNER',
+            customer_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            client_uuid: REJ_V544_UUID_1,
+            inbound_id: 7,
+            panel_identity: PANEL_ID,
+            package_name: 'Dialog Unlimited',
+            status: 'rejected',
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+      },
+    },
+    {
+      name: 'malformed UUID on rejected order',
+      seed: {
+        orders: [
+          {
+            id: 'ord-malformed-uuid',
+            order_id: 'ORD-MALFORMED-UUID',
+            customer_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            client_uuid: 'bad uuid/with spaces!',
+            inbound_id: 7,
+            panel_identity: PANEL_ID,
+            package_name: 'Dialog Unlimited',
+            status: 'rejected',
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+      },
+    },
+    {
+      name: 'panel_identity matches DIFFERENT panel than currentPanelIdentity',
+      seed: {
+        vpn_accounts: [
+          {
+            id: 'acc-other-panel',
+            user_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            uuid: REJ_V544_UUID_1,
+            order_id: 'ord-other-panel',
+            inbound_id: 7,
+            status: 'disabled',
+            panel_identity: OTHER_PANEL_ID,
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+        orders: [
+          {
+            id: 'ord-other-panel',
+            order_id: 'ORD-OTHER-PANEL',
+            customer_id: CUSTOMER_ID,
+            email: CUSTOMER_EMAIL,
+            client_uuid: REJ_V544_UUID_1,
+            inbound_id: 7,
+            panel_identity: OTHER_PANEL_ID,
+            package_name: 'Dialog Unlimited',
+            status: 'rejected',
+            created_at: PAST_CREATED_AT,
+          },
+        ],
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const db = createMockCustomerDb(tc.seed);
+    const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () => makeUncachedListResult([makeInbound(7, [])]),
+    });
+    assert.equal(result.configs.length, 1, `Fail-safe must preserve rejected card for case: ${tc.name}`);
+    assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_1);
+    assert.equal(result.configs[0].panelAbsenceClassification, null, `Conflict case must not claim clean absence: ${tc.name}`);
+  }
+});
+
+test('V5.4.4-7: Panel timeout, auth/network failure, malformed inbound, global duplicate UUID, and removed historical inbound fail safe and preserve rejected card', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  const makeSeed = () =>
+    createMockCustomerDb({
+      vpn_accounts: [
+        {
+          id: 'acc-rej-safe',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_1,
+          order_id: 'ord-rej-safe',
+          inbound_id: 13,
+          remark: 'rej-safe',
+          package_name: 'Dialog Unlimited',
+          vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-safe`,
+          expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+          status: 'disabled',
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-rej-safe',
+          order_id: 'ORD-REJ-SAFE',
+          customer_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          client_uuid: REJ_V544_UUID_1,
+          inbound_id: 13,
+          panel_identity: PANEL_ID,
+          package_name: 'Dialog Unlimited',
+          status: 'rejected',
+          rejection_reason: 'Check slip',
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+    });
+
+  // 7a. Panel timeout / network failure
+  {
+    const db = makeSeed();
+    const res = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () => {
+        throw new Error('3X-UI panel auth failed / network timeout');
+      },
+    });
+    assert.equal(res.configs.length, 1, 'Panel auth/network failure must preserve rejected card');
+    assertRejectedCardRedacted(res.configs[0], REJ_V544_UUID_1);
+    assert.equal(res.configs[0].panelStatusVerified, false);
+  }
+
+  // 7b. Malformed inbound JSON
+  {
+    const db = makeSeed();
+    const res = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () =>
+        makeUncachedListResult([makeInbound(13, [], '{broken-json')], {
+          allInboundsCleanlyParsed: false,
+          unparsedInboundIds: [13],
+        }),
+    });
+    assert.equal(res.configs.length, 1, 'Malformed inbound must preserve rejected card');
+    assertRejectedCardRedacted(res.configs[0], REJ_V544_UUID_1);
+  }
+
+  // 7c. Global duplicate UUID (unrelated UUID duplicated across two inbounds)
+  {
+    const db = makeSeed();
+    const res = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () =>
+        makeUncachedListResult([
+          makeInbound(13, [{ id: REJ_V544_UUID_OTHER, email: 'dup-a' }]),
+          makeInbound(14, [{ id: REJ_V544_UUID_OTHER, email: 'dup-b' }]),
+        ]),
+    });
+    assert.equal(res.configs.length, 1, 'Unrelated global duplicate UUID must prevent hiding rejected card');
+    assertRejectedCardRedacted(res.configs[0], REJ_V544_UUID_1);
+  }
+
+  // 7d. Removed historical inbound (expected inbound 13 no longer exists in snapshot)
+  {
+    const db = makeSeed();
+    const res = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () =>
+        makeUncachedListResult([makeInbound(1, []), makeInbound(2, [])]),
+    });
+    assert.equal(res.configs.length, 1, 'Removed historical inbound must preserve rejected card');
+    assertRejectedCardRedacted(res.configs[0], REJ_V544_UUID_1);
+    assert.equal(res.configs[0].panelAbsenceClassification, null);
+  }
+});
+
+test('V5.4.4-8: Mixed account — working active/renewable VPN (rexgg) remains intact alongside present rejected client and hidden deleted rejected client using single panel-wide read', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  let fullPanelCalls = 0;
+  const db = createMockCustomerDb({
+    vpn_accounts: [
+      {
+        id: 'acc-rexgg-mix',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REXGG_UUID,
+        order_id: 'ord-rexgg-mix',
+        inbound_id: 1,
+        remark: 'rexgg',
+        package_name: 'Dialog Unlimited',
+        vless_url: `vless://${REXGG_UUID}@sg.firevpn.example:443?security=none#rexgg`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'active',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+      {
+        id: 'acc-rej-alive',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REJ_V544_UUID_1,
+        order_id: 'ord-rej-alive',
+        inbound_id: 2,
+        remark: 'rej-alive',
+        package_name: 'SIM 100GB',
+        vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#rej-alive`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'disabled',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+      {
+        id: 'acc-rej-gone',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REJ_V544_UUID_2,
+        order_id: 'ord-rej-gone',
+        inbound_id: 2,
+        remark: 'rej-gone',
+        package_name: 'Router Unlimited',
+        vless_url: `vless://${REJ_V544_UUID_2}@sg.firevpn.example:443?security=none#rej-gone`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'disabled',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    orders: [
+      {
+        id: 'ord-rexgg-mix',
+        order_id: 'ORD-REXGG-MIX',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REXGG_UUID,
+        inbound_id: 1,
+        panel_identity: PANEL_ID,
+        package_name: 'Dialog Unlimited',
+        status: 'approved',
+        payment_status: 'paid',
+        created_at: PAST_CREATED_AT,
+      },
+      {
+        id: 'ord-rej-alive',
+        order_id: 'ORD-REJ-ALIVE',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REJ_V544_UUID_1,
+        inbound_id: 2,
+        panel_identity: PANEL_ID,
+        package_name: 'SIM 100GB',
+        status: 'rejected',
+        rejection_reason: 'Slip unclear',
+        created_at: PAST_CREATED_AT,
+      },
+      {
+        id: 'ord-rej-gone',
+        order_id: 'ORD-REJ-GONE',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REJ_V544_UUID_2,
+        inbound_id: 2,
+        panel_identity: PANEL_ID,
+        package_name: 'Router Unlimited',
+        status: 'rejected',
+        rejection_reason: 'Slip rejected',
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+  });
+
+  const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    getLiveInboundFn: async (id: number) =>
+      id === 1 ? makeInbound(1, [{ id: REXGG_UUID, email: 'rexgg', enable: true }]) : null,
+    fetchUncachedLiveInboundsListFn: async () => {
+      fullPanelCalls += 1;
+      return makeUncachedListResult([
+        makeInbound(1, [{ id: REXGG_UUID, email: 'rexgg', enable: true }]),
+        makeInbound(2, [{ id: REJ_V544_UUID_1, email: 'rej-alive', enable: false }]),
+      ]);
+    },
+  });
+
+  assert.equal(fullPanelCalls, 1, 'Must reuse a single full-panel read across all unmatched rejected candidates');
+  assert.equal(result.configs.length, 2, 'Active rexgg + live rejected config visible; deleted rejected config hidden');
+
+  const partitioned = partitionUsableAndHistoricalVpnConfigs(result.configs);
+  assert.equal(partitioned.usableConfigs.length, 1);
+  assert.equal(partitioned.usableConfigs[0].uuid, REXGG_UUID);
+  assert.equal(partitioned.usableConfigs[0].status, 'Active');
+  assert.equal(
+    isRenewalCandidateEligible({
+      uuid: REXGG_UUID,
+      account: db.state.vpn_accounts[0],
+      liveConfig: partitioned.usableConfigs[0],
+    }),
+    true,
+    'Existing working active VPN must remain fully renewable'
+  );
+
+  assert.equal(partitioned.rejectedConfigs.length, 1);
+  assert.equal(partitioned.rejectedConfigs[0].orderId, 'ORD-REJ-ALIVE');
+  assertRejectedCardRedacted(partitioned.rejectedConfigs[0], REJ_V544_UUID_1);
+  assert.equal(partitioned.historicalAbsentConfigs.length, 0);
+  assert.equal(db.state.writes.length, 0);
+});
+
+test('V5.4.4-9 (Safety #3): Mixed deleted + non-deleted sibling records sharing one UUID on a rejected order fail safe across the entire pipeline with zero DB writes', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  // Case 9a: vpn_accounts row is deleted (with tombstone) while vpn_configs row for same UUID/order is non-deleted (disabled)
+  {
+    const db = createMockCustomerDb({
+      vpn_accounts: [
+        {
+          id: 'acc-mixed-del',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_1,
+          order_id: 'ord-mixed-rej-1',
+          inbound_id: 7,
+          remark: 'mixed-rej-1',
+          package_name: 'Dialog Unlimited',
+          vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#mixed-rej-1`,
+          expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+          status: 'deleted',
+          deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      vpn_configs: [
+        {
+          id: 'cfg-mixed-alive',
+          customer_uid: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_1,
+          order_id: 'ord-mixed-rej-1',
+          inbound_id: 7,
+          package_name: 'Dialog Unlimited',
+          vless_url: `vless://${REJ_V544_UUID_1}@sg.firevpn.example:443?security=none#mixed-rej-1`,
+          status: 'disabled',
+          deleted_from_panel_at: null,
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-mixed-rej-1',
+          order_id: 'ORD-MIXED-REJ-1',
+          customer_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          client_uuid: REJ_V544_UUID_1,
+          inbound_id: 7,
+          panel_identity: PANEL_ID,
+          package_name: 'Dialog Unlimited',
+          status: 'rejected',
+          rejection_reason: 'Slip mismatch',
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+    });
+
+    const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () => makeUncachedListResult([makeInbound(7, [])]),
+    });
+
+    assert.equal(result.configs.length, 1, 'Mixed deleted + non-deleted sibling rows must fail safe and preserve redacted rejected card');
+    assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_1);
+    assert.equal(result.configs[0].orderId, 'ORD-MIXED-REJ-1');
+    assert.equal(
+      (result.deletedUuids || []).includes(REJ_V544_UUID_1),
+      false,
+      'Conflicting mixed-state UUID must NEVER enter deletedUuids'
+    );
+    assert.equal(
+      (result.deletedOrderIds || []).includes('ord-mixed-rej-1'),
+      false,
+      'Conflicting mixed-state order must NEVER enter deletedOrderIds'
+    );
+    assert.equal(db.state.writes.length, 0, 'Must never overwrite, repair, or delete conflicting DB records');
+  }
+
+  // Case 9b: Two vpn_accounts rows sharing the same UUID/order — one deleted, one non-deleted disabled
+  {
+    const db = createMockCustomerDb({
+      vpn_accounts: [
+        {
+          id: 'acc-dup-del',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_2,
+          order_id: 'ord-mixed-rej-2',
+          inbound_id: 7,
+          remark: 'mixed-rej-2',
+          package_name: 'Router Unlimited',
+          vless_url: `vless://${REJ_V544_UUID_2}@sg.firevpn.example:443?security=none#mixed-rej-2`,
+          status: 'deleted',
+          deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+        {
+          id: 'acc-dup-disabled',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_2,
+          order_id: 'ord-mixed-rej-2',
+          inbound_id: 7,
+          remark: 'mixed-rej-2',
+          package_name: 'Router Unlimited',
+          vless_url: `vless://${REJ_V544_UUID_2}@sg.firevpn.example:443?security=none#mixed-rej-2`,
+          status: 'disabled',
+          deleted_from_panel_at: null,
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-mixed-rej-2',
+          order_id: 'ORD-MIXED-REJ-2',
+          customer_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          client_uuid: REJ_V544_UUID_2,
+          inbound_id: 7,
+          panel_identity: PANEL_ID,
+          package_name: 'Router Unlimited',
+          status: 'rejected',
+          rejection_reason: 'Duplicate receipt',
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+    });
+
+    const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () => makeUncachedListResult([makeInbound(7, [])]),
+    });
+
+    assert.equal(result.configs.length, 1, 'Duplicate vpn_accounts rows with mixed deletion state must fail safe and preserve rejected card');
+    assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_2);
+    assert.equal((result.deletedUuids || []).includes(REJ_V544_UUID_2), false);
+    assert.equal((result.deletedOrderIds || []).includes('ord-mixed-rej-2'), false);
+    assert.equal(db.state.writes.length, 0);
+  }
+});
+
+test('V5.4.4-10 (Safety #3): Earlier pipeline UUID filter does NOT drop a working active VPN when a stale deleted vpn_configs sibling shares its UUID', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  const db = createMockCustomerDb({
+    vpn_configs: [
+      {
+        id: 'cfg-stale-deleted',
+        customer_uid: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REXGG_UUID,
+        order_id: 'ord-rexgg-mixed',
+        inbound_id: 1,
+        package_name: 'Dialog Unlimited',
+        vless_url: `vless://${REXGG_UUID}@sg.firevpn.example:443?security=none#rexgg`,
+        status: 'deleted',
+        deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    vpn_accounts: [
+      {
+        id: 'acc-rexgg-live',
+        user_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        uuid: REXGG_UUID,
+        order_id: 'ord-rexgg-mixed',
+        inbound_id: 1,
+        remark: 'rexgg',
+        package_name: 'Dialog Unlimited',
+        vless_url: `vless://${REXGG_UUID}@sg.firevpn.example:443?security=none#rexgg`,
+        expiry_date: new Date(FUTURE_EXPIRY_MS).toISOString(),
+        status: 'active',
+        deleted_from_panel_at: null,
+        panel_identity: PANEL_ID,
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+    orders: [
+      {
+        id: 'ord-rexgg-mixed',
+        order_id: 'ORD-REXGG-MIXED',
+        customer_id: CUSTOMER_ID,
+        email: CUSTOMER_EMAIL,
+        client_uuid: REXGG_UUID,
+        inbound_id: 1,
+        panel_identity: PANEL_ID,
+        package_name: 'Dialog Unlimited',
+        status: 'approved',
+        payment_status: 'paid',
+        created_at: PAST_CREATED_AT,
+      },
+    ],
+  });
+
+  const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+    dbClient: db as any,
+    adminDbClient: db as any,
+    currentPanelIdentity: PANEL_ID,
+    getLiveInboundFn: async (id: number) =>
+      id === 1 ? makeInbound(1, [{ id: REXGG_UUID, email: 'rexgg', enable: true }]) : null,
+    fetchUncachedLiveInboundsListFn: async () =>
+      makeUncachedListResult([makeInbound(1, [{ id: REXGG_UUID, email: 'rexgg', enable: true }])]),
+  });
+
+  assert.equal(result.configs.length, 1, 'Working active VPN must NEVER be hidden by a stale deleted sibling row');
+  assert.equal(result.configs[0].uuid, REXGG_UUID);
+  assert.equal(result.configs[0].status, 'Active');
+  assert.equal(
+    (result.deletedUuids || []).includes(REXGG_UUID),
+    false,
+    'Active working VPN UUID with mixed sibling deletion state must NEVER be emitted in deletedUuids'
+  );
+  assert.equal((result.deletedOrderIds || []).length, 0);
+  assert.equal(db.state.writes.length, 0);
+});
+
+test('V5.4.4-11 (Safety #3): Multi-client rejected order (one deleted UUID + one non-deleted UUID) and conflicting panel_identity fail safe with zero deletedOrderIds and zero DB writes', async () => {
+  resetXuiServiceCachesForTests();
+  resetLastKnownClientTrafficCacheForTests();
+
+  // Case 11a: Two distinct UUIDs linked to one rejected order — one deleted, one disabled
+  {
+    const db = createMockCustomerDb({
+      vpn_accounts: [
+        {
+          id: 'acc-multi-1',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_1,
+          order_id: 'ord-multi-rej',
+          inbound_id: 7,
+          remark: 'multi-1',
+          package_name: 'SIM 100GB',
+          status: 'deleted',
+          deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+        {
+          id: 'acc-multi-2',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_2,
+          order_id: 'ord-multi-rej',
+          inbound_id: 7,
+          remark: 'multi-2',
+          package_name: 'SIM 100GB',
+          status: 'disabled',
+          deleted_from_panel_at: null,
+          panel_identity: PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-multi-rej',
+          order_id: 'ORD-MULTI-REJ',
+          customer_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          client_uuid: REJ_V544_UUID_1,
+          inbound_id: 7,
+          panel_identity: PANEL_ID,
+          package_name: 'SIM 100GB',
+          status: 'rejected',
+          rejection_reason: 'Partial verification failure',
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+    });
+
+    const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () =>
+        makeUncachedListResult([makeInbound(7, [{ id: REJ_V544_UUID_2, email: 'multi-2', enable: false }])]),
+    });
+
+    assert.equal(result.configs.length, 1);
+    assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_1);
+    assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_2);
+    assert.equal((result.deletedOrderIds || []).includes('ord-multi-rej'), false);
+    assert.equal(db.state.writes.length, 0);
+  }
+
+  // Case 11b: Conflicting panel_identity between order and deleted account row
+  {
+    const db = createMockCustomerDb({
+      vpn_accounts: [
+        {
+          id: 'acc-panel-mismatch',
+          user_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          uuid: REJ_V544_UUID_OTHER,
+          order_id: 'ord-panel-mismatch',
+          inbound_id: 7,
+          remark: 'panel-mismatch',
+          package_name: 'SIM 100GB',
+          status: 'deleted',
+          deleted_from_panel_at: '2026-06-01T00:00:00.000Z',
+          panel_identity: OTHER_PANEL_ID,
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-panel-mismatch',
+          order_id: 'ORD-PANEL-MISMATCH',
+          customer_id: CUSTOMER_ID,
+          email: CUSTOMER_EMAIL,
+          client_uuid: REJ_V544_UUID_OTHER,
+          inbound_id: 7,
+          panel_identity: PANEL_ID,
+          package_name: 'SIM 100GB',
+          status: 'rejected',
+          rejection_reason: 'Cross-panel slip',
+          created_at: PAST_CREATED_AT,
+        },
+      ],
+    });
+
+    const result = await getMyConfigs(CUSTOMER_ID, CUSTOMER_EMAIL, undefined, {
+      dbClient: db as any,
+      adminDbClient: db as any,
+      currentPanelIdentity: PANEL_ID,
+      fetchUncachedLiveInboundsListFn: async () => makeUncachedListResult([makeInbound(7, [])]),
+    });
+
+    assert.equal(result.configs.length, 1, 'Conflicting panel_identity must fail safe and preserve redacted rejected card');
+    assertRejectedCardRedacted(result.configs[0], REJ_V544_UUID_OTHER);
+    assert.equal((result.deletedOrderIds || []).includes('ord-panel-mismatch'), false);
+    assert.equal(db.state.writes.length, 0);
+  }
+});
+
 

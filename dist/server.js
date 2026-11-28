@@ -21065,7 +21065,32 @@ var isOrderRejectedOrRevoked = (ord, grantStatus) => {
   const gStatus = String(grantStatus || "").toLowerCase().trim();
   return rawStatus === "rejected" || rawPayStatus === "rejected" || provStatus === "revoked" || provStatus === "revoke_failed" || provStatus === "rejected" || gStatus === "revoked" || gStatus === "revoke_failed" || gStatus === "rejected";
 };
-var buildRejectedVpnDisplayConfig = (ord, grant) => {
+var extractUuidFromVlessUri = (rawUrl) => {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed || !trimmed.toLowerCase().startsWith("vless://")) return "";
+  const withoutScheme = trimmed.slice("vless://".length);
+  const atIdx = withoutScheme.indexOf("@");
+  if (atIdx <= 0) return "";
+  return withoutScheme.slice(0, atIdx).trim().toLowerCase();
+};
+var REJECTED_UUID_PLACEHOLDERS = /* @__PURE__ */ new Set([
+  "null",
+  "undefined",
+  "none",
+  "n/a",
+  "na",
+  "unavailable",
+  "invalid",
+  "malformed"
+]);
+var isWellFormedRejectedCandidateUuid = (raw) => {
+  const norm = String(raw || "").trim().toLowerCase();
+  if (!norm || norm.length < 6 || norm.length > 128) return false;
+  if (REJECTED_UUID_PLACEHOLDERS.has(norm)) return false;
+  if (/[\s@/?#]/.test(norm) || norm.includes("://")) return false;
+  return /^[a-z0-9][a-z0-9._:-]{4,126}[a-z0-9]$/i.test(norm);
+};
+var buildRejectedVpnDisplayConfig = (ord, grant, verification) => {
   let pmJson = {};
   try {
     pmJson = typeof ord.payment_method === "string" ? JSON.parse(ord.payment_method) : ord.payment_method || {};
@@ -21087,6 +21112,10 @@ var buildRejectedVpnDisplayConfig = (ord, grant) => {
   const expiryDate = ord.expiry_date || ord.expiryDate || "";
   const rawTrafficLimitText = isTrialOrd ? "1GB" : ord.traffic_limit && String(ord.traffic_limit).trim() !== "" ? String(ord.traffic_limit).trim() : "Unavailable";
   const rejectedQuotaVerified = rawTrafficLimitText !== "Unavailable";
+  const resolvedPanelStatusVerified = verification?.panelStatusVerified !== void 0 ? Boolean(verification.panelStatusVerified) : true;
+  const resolvedPanelWideAbsentVerified = verification?.panelWideAbsentVerified === true;
+  const resolvedPanelAbsenceClassification = verification?.panelAbsenceClassification ?? null;
+  const resolvedPanelProvenanceVerified = verification?.panelProvenanceVerified === true;
   return {
     id: `rejected-${orderDocId || displayOrderId}`,
     orderId: displayOrderId,
@@ -21113,7 +21142,7 @@ var buildRejectedVpnDisplayConfig = (ord, grant) => {
     quotaVerified: rejectedQuotaVerified,
     usedTrafficKnown: false,
     remainingTrafficKnown: false,
-    panelStatusVerified: true,
+    panelStatusVerified: resolvedPanelStatusVerified,
     statusReason: "payment_rejected",
     totalTrafficBytes: 0,
     remainingTrafficBytes: 0,
@@ -21140,9 +21169,9 @@ var buildRejectedVpnDisplayConfig = (ord, grant) => {
     rejectionReason: safeReason,
     trafficResetEligible: false,
     isUnlimitedPlan: false,
-    panelWideAbsentVerified: false,
-    panelAbsenceClassification: null,
-    panelProvenanceVerified: false
+    panelWideAbsentVerified: resolvedPanelWideAbsentVerified,
+    panelAbsenceClassification: resolvedPanelAbsenceClassification,
+    panelProvenanceVerified: resolvedPanelProvenanceVerified
   };
 };
 var getMyConfigs = async (uid, email, _token, options) => {
@@ -21153,7 +21182,7 @@ var getMyConfigs = async (uid, email, _token, options) => {
   const adminDb = options?.adminDbClient || supabaseAdmin;
   const nowMs = options?.nowMs ?? Date.now();
   if (!userUid && !userEmail) {
-    return { configs: [], deletedUuids: [], legacyReconciliationRecords: [], dbTime: 0 };
+    return { configs: [], deletedUuids: [], deletedOrderIds: [], legacyReconciliationRecords: [], dbTime: 0 };
   }
   const totalRequestBudgetMs = options?.totalRequestBudgetMs && Number.isFinite(options.totalRequestBudgetMs) && options.totalRequestBudgetMs > 0 ? Math.max(50, Math.min(Math.floor(options.totalRequestBudgetMs), 12e3)) : CUSTOMER_MY_CONFIGS_TOTAL_BUDGET_MS;
   const customerRequestDeadlineMs = dbStart + totalRequestBudgetMs;
@@ -21223,6 +21252,10 @@ var getMyConfigs = async (uid, email, _token, options) => {
   const recordedOwnerUidByUuid = /* @__PURE__ */ new Map();
   const recordedPanelByUuid = /* @__PURE__ */ new Map();
   const conflictingOwnershipUuids = /* @__PURE__ */ new Set();
+  const conflictingOwnershipOrderIds = /* @__PURE__ */ new Set();
+  const ownerVerifiedDeletedUuids = /* @__PURE__ */ new Set();
+  const confirmedDeletedOrderIds = /* @__PURE__ */ new Set();
+  const nonDeletedActiveOrderIds = /* @__PURE__ */ new Set();
   const recordInboundForUuidAndOrder = (normUuid, orderId, rawIbId) => {
     const ibId = Number(rawIbId);
     if (Number.isNaN(ibId) || ibId <= 0) return;
@@ -21311,11 +21344,26 @@ var getMyConfigs = async (uid, email, _token, options) => {
   const vpnConfigsData = Array.from(vpnConfigsMap.values());
   const confirmedDeletedUuids = /* @__PURE__ */ new Set();
   const blockedNonActiveUuids = /* @__PURE__ */ new Set();
+  const deletedLinkedUuids = /* @__PURE__ */ new Set();
+  const nonDeletedLinkedUuids = /* @__PURE__ */ new Set();
+  const ownerVerifiedDeletedCandidateUuids = /* @__PURE__ */ new Set();
   const vpnConfigOrderIds = /* @__PURE__ */ new Set();
   const vpnConfigByUuid = /* @__PURE__ */ new Map();
+  const vpnConfigsByOrderId = /* @__PURE__ */ new Map();
+  const vpnConfigsByUuidList = /* @__PURE__ */ new Map();
   vpnConfigsData.forEach((cfg) => {
     const normUuid = cfg.uuid ? String(cfg.uuid).trim().toLowerCase() : "";
     const ordIdStr = cfg.order_id ? String(cfg.order_id).trim() : "";
+    const cfgOwnerUids = Array.from(
+      new Set([cfg.user_id, cfg.customer_uid].map((u) => String(u || "").trim()).filter(Boolean))
+    );
+    const hasCfgOwnerConflict = Boolean(
+      cfgOwnerUids.length > 1 || userUid && cfgOwnerUids.some((u) => u !== userUid)
+    );
+    if (hasCfgOwnerConflict) {
+      if (normUuid) conflictingOwnershipUuids.add(normUuid);
+      if (ordIdStr) conflictingOwnershipOrderIds.add(ordIdStr);
+    }
     if (normUuid) {
       if (vpnConfigByUuid.has(normUuid)) {
         const prevCfg = vpnConfigByUuid.get(normUuid);
@@ -21325,19 +21373,31 @@ var getMyConfigs = async (uid, email, _token, options) => {
         }
       }
       vpnConfigByUuid.set(normUuid, cfg);
+      const list = vpnConfigsByUuidList.get(normUuid) || [];
+      list.push(cfg);
+      vpnConfigsByUuidList.set(normUuid, list);
     }
     if (ordIdStr) {
       vpnConfigOrderIds.add(ordIdStr);
+      const ordList = vpnConfigsByOrderId.get(ordIdStr) || [];
+      ordList.push(cfg);
+      vpnConfigsByOrderId.set(ordIdStr, ordList);
     }
     recordOwnershipMetadata(normUuid, [cfg.user_id, cfg.customer_uid], cfg.panel_identity);
     const cfgStatus = String(cfg.status || "").toLowerCase().trim();
     const isDeleted = cfgStatus === "deleted" || Boolean(cfg.deleted_from_panel_at);
     if (isDeleted && normUuid) {
-      confirmedDeletedUuids.add(normUuid);
-      blockedNonActiveUuids.add(normUuid);
+      deletedLinkedUuids.add(normUuid);
+      if (!hasCfgOwnerConflict && !conflictingOwnershipUuids.has(normUuid)) {
+        ownerVerifiedDeletedCandidateUuids.add(normUuid);
+      }
+    } else if (!isDeleted && normUuid && !hasCfgOwnerConflict) {
+      nonDeletedLinkedUuids.add(normUuid);
     }
-    if (cfgStatus === "deleted" || cfgStatus === "rejected" || cfgStatus === "cancelled" || cfgStatus === "pending" || cfgStatus === "revoked") {
+    if (!isDeleted && (cfgStatus === "rejected" || cfgStatus === "cancelled" || cfgStatus === "pending" || cfgStatus === "revoked")) {
       if (normUuid) blockedNonActiveUuids.add(normUuid);
+    } else if (ordIdStr && !isDeleted && (cfgStatus === "active" || cfgStatus === "enabled" || cfgStatus === "approved" || cfgStatus === "disabled" || cfgStatus === "expired")) {
+      nonDeletedActiveOrderIds.add(ordIdStr);
     }
     recordInboundForUuidAndOrder(normUuid, ordIdStr, cfg.inbound_id);
   });
@@ -21378,6 +21438,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
           const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || "").trim().toLowerCase();
           if (userUid && docUid && docUid !== userUid) {
             if (cUuid) conflictingOwnershipUuids.add(cUuid);
+            if (ord.id) conflictingOwnershipOrderIds.add(String(ord.id).trim());
+            if (ord.order_id) conflictingOwnershipOrderIds.add(String(ord.order_id).trim());
             return;
           }
           if (!userUid || !docUid || docUid === userUid) {
@@ -21462,25 +21524,11 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
     }
   }
-  allOrders.forEach((ord) => {
-    const rawStatus = String(ord.status || "").toLowerCase().trim();
-    const ordUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
-    const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || "").trim().toLowerCase();
-    const ordIdStr = String(ord.id || ord.order_id || "").trim();
-    recordOwnershipMetadata(cUuid, [ordUid], ord.panel_identity);
-    recordInboundForUuidAndOrder(cUuid, ordIdStr, ord.inbound_id);
-    if (isOrderProvisionallyActive(ord)) {
-      return;
-    }
-    const provStatus = String(ord.provisioning_status || "").toLowerCase().trim();
-    if (rawStatus === "pending" || rawStatus === "rejected" || rawStatus === "cancelled" || rawStatus === "deleted" || rawStatus === "provisioning" || provStatus === "revoked" || provStatus === "revoke_failed" || provStatus === "rejected") {
-      if (ord.id) nonApprovedOrderIds.add(String(ord.id).trim());
-      if (ord.order_id) nonApprovedOrderIds.add(String(ord.order_id).trim());
-      if (cUuid) nonApprovedOrderUuids.add(cUuid);
-    }
-  });
   const configs = [];
   const vpnAccountByUuid = /* @__PURE__ */ new Map();
+  const vpnAccountsByOrderId = /* @__PURE__ */ new Map();
+  const vpnAccountsByUuidList = /* @__PURE__ */ new Map();
+  const ownerMatchedVpnAccs = [];
   try {
     let vpnAccs = [];
     if (userUid) {
@@ -21508,6 +21556,7 @@ var getMyConfigs = async (uid, email, _token, options) => {
           const accUuid = String(acc.uuid || "").trim().toLowerCase();
           if (userUid && docUserId && docUserId !== userUid) {
             if (accUuid) conflictingOwnershipUuids.add(accUuid);
+            if (acc.order_id) conflictingOwnershipOrderIds.add(String(acc.order_id).trim());
             return false;
           }
           return !userUid || !docUserId || docUserId === userUid;
@@ -21521,75 +21570,136 @@ var getMyConfigs = async (uid, email, _token, options) => {
         const configUuid = String(acc.uuid || "").trim();
         const normUuid = configUuid.toLowerCase();
         recordOwnershipMetadata(normUuid, [docUserId], acc.panel_identity);
+        const rawAccOrderId = String(acc.order_id || "").trim();
         const orderId = String(acc.order_id || acc.id || "").trim();
         recordInboundForUuidAndOrder(normUuid, orderId, acc.inbound_id);
-        const matchesUser = userUid ? docUserId === userUid || !docUserId && userEmail && docEmail === userEmail : userEmail && docEmail === userEmail;
-        if (!matchesUser) return;
-        const accStatus = String(acc.status || "active").toLowerCase().trim();
-        if (normUuid) {
-          vpnAccountByUuid.set(normUuid, acc);
-        }
-        if (accStatus === "deleted" || Boolean(acc.deleted_from_panel_at)) {
-          if (normUuid) {
-            confirmedDeletedUuids.add(normUuid);
-            blockedNonActiveUuids.add(normUuid);
-          }
+        if (userUid && docUserId && docUserId !== userUid) {
+          if (normUuid) conflictingOwnershipUuids.add(normUuid);
+          if (rawAccOrderId) conflictingOwnershipOrderIds.add(rawAccOrderId);
           return;
         }
-        const isDisplayableStatus = accStatus === "active" || accStatus === "enabled" || accStatus === "approved" || accStatus === "disabled" || accStatus === "expired";
-        const isBlockedByOrder = orderId && nonApprovedOrderIds.has(orderId) || normUuid && nonApprovedOrderUuids.has(normUuid) || normUuid && blockedNonActiveUuids.has(normUuid);
-        if (isDisplayableStatus && !isBlockedByOrder && configUuid && acc.vless_url) {
-          const isTrialAcc = !!(acc.is_trial || orderId.startsWith("TRIAL-"));
-          const cfgRow = vpnConfigByUuid.get(normUuid);
-          const accPanelId = String(acc.panel_identity || "").trim();
-          const cfgPanelId = String(cfgRow?.panel_identity || "").trim();
-          if (accPanelId && cfgPanelId && accPanelId !== cfgPanelId) {
-            conflictingOwnershipUuids.add(normUuid);
+        const matchesUser = userUid ? docUserId === userUid || !docUserId && userEmail && docEmail === userEmail : userEmail && docEmail === userEmail;
+        if (!matchesUser) return;
+        ownerMatchedVpnAccs.push(acc);
+        const accStatus = String(acc.status || "active").toLowerCase().trim();
+        const isAccDeleted = accStatus === "deleted" || Boolean(acc.deleted_from_panel_at);
+        if (normUuid) {
+          vpnAccountByUuid.set(normUuid, acc);
+          const list = vpnAccountsByUuidList.get(normUuid) || [];
+          list.push(acc);
+          vpnAccountsByUuidList.set(normUuid, list);
+          if (isAccDeleted) {
+            deletedLinkedUuids.add(normUuid);
+            if (!conflictingOwnershipUuids.has(normUuid)) {
+              ownerVerifiedDeletedCandidateUuids.add(normUuid);
+            }
+          } else {
+            nonDeletedLinkedUuids.add(normUuid);
           }
-          const hasConflictIb = conflictingInboundUuids.has(normUuid);
-          const inboundId = hasConflictIb ? null : inboundMap.get(orderId) || inboundMap.get(normUuid) || null;
-          configs.push({
-            orderId: acc.order_id || acc.id,
-            packageName: acc.remark || "FIREVPN Package",
-            configUrl: acc.vless_url,
-            uuid: configUuid,
-            expiryDate: acc.expiry_date || (acc.expiry_time ? new Date(acc.expiry_time).toISOString() : ""),
-            inboundId,
-            trafficLimit: isTrialAcc ? "1GB" : acc.total_bytes > 0 ? `${acc.total_bytes / (1024 * 1024 * 1024)}GB` : "Unlimited",
-            serverNode: acc.server_name || "Singapore",
-            _rawLimit: isTrialAcc ? 1 * 1024 * 1024 * 1024 : acc.total_bytes || 0,
-            isTrial: isTrialAcc,
-            templateId: acc.template_id || null,
-            _dbAccountId: acc.id || null,
-            _dbConfigId: cfgRow?.id || null,
-            _dbStatus: accStatus,
-            _recordPanelIdentity: acc.panel_identity || cfgRow?.panel_identity || null,
-            _recordServerId: acc.server_id || cfgRow?.server_id || null,
-            _persistedInboundId: inboundId,
-            _persistedHasUserId: Boolean(docUserId) && !conflictingOwnershipUuids.has(normUuid),
-            _hasConflictingInboundId: hasConflictIb,
-            _hasConflictingOwnership: conflictingOwnershipUuids.has(normUuid),
-            _legacySource: "vpn_accounts",
-            _storedUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
-            _storedDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
-            _storedUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
-            _hasExplicitStoredCounters: Boolean(
-              acc.up_bytes !== null && acc.up_bytes !== void 0 || acc.down_bytes !== null && acc.down_bytes !== void 0 || acc.used_bytes !== null && acc.used_bytes !== void 0
-            ),
-            _initialStoredUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
-            _initialStoredDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
-            _initialStoredUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
-            _initialLastResetAtMs: parseTimestampToMsSafe(acc.last_traffic_reset_at || acc.traffic_reset_at) || 0,
-            _createdAt: acc.created_at || cfgRow?.created_at || null,
-            _ownerUid: docUserId || userUid || null,
-            _ownerEmail: docEmail || userEmail || null
-          });
+        }
+        if (rawAccOrderId) {
+          const ordList = vpnAccountsByOrderId.get(rawAccOrderId) || [];
+          ordList.push(acc);
+          vpnAccountsByOrderId.set(rawAccOrderId, ordList);
         }
       });
     }
   } catch (err) {
     throw createCustomerQueryFailureError("vpn_accounts_query", err);
   }
+  const mixedDeletionStateUuids = /* @__PURE__ */ new Set();
+  deletedLinkedUuids.forEach((normUuid) => {
+    if (nonDeletedLinkedUuids.has(normUuid)) {
+      mixedDeletionStateUuids.add(normUuid);
+      return;
+    }
+    confirmedDeletedUuids.add(normUuid);
+    blockedNonActiveUuids.add(normUuid);
+    if (ownerVerifiedDeletedCandidateUuids.has(normUuid) && !conflictingOwnershipUuids.has(normUuid)) {
+      ownerVerifiedDeletedUuids.add(normUuid);
+    }
+  });
+  allOrders.forEach((ord) => {
+    const rawStatus = String(ord.status || "").toLowerCase().trim();
+    const ordUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
+    const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || "").trim().toLowerCase();
+    const ordIdStr = String(ord.id || ord.order_id || "").trim();
+    recordOwnershipMetadata(cUuid, [ordUid], ord.panel_identity);
+    recordInboundForUuidAndOrder(cUuid, ordIdStr, ord.inbound_id);
+    if (isOrderProvisionallyActive(ord)) {
+      return;
+    }
+    const provStatus = String(ord.provisioning_status || "").toLowerCase().trim();
+    if (rawStatus === "pending" || rawStatus === "rejected" || rawStatus === "cancelled" || rawStatus === "deleted" || rawStatus === "provisioning" || provStatus === "revoked" || provStatus === "revoke_failed" || provStatus === "rejected") {
+      if (ord.id) nonApprovedOrderIds.add(String(ord.id).trim());
+      if (ord.order_id) nonApprovedOrderIds.add(String(ord.order_id).trim());
+      if (cUuid) nonApprovedOrderUuids.add(cUuid);
+    }
+  });
+  ownerMatchedVpnAccs.forEach((acc) => {
+    const docUserId = String(acc.user_id || "").trim();
+    const docEmail = String(acc.email || "").toLowerCase().trim();
+    const configUuid = String(acc.uuid || "").trim();
+    const normUuid = configUuid.toLowerCase();
+    const rawAccOrderId = String(acc.order_id || "").trim();
+    const orderId = String(acc.order_id || acc.id || "").trim();
+    const accStatus = String(acc.status || "active").toLowerCase().trim();
+    if (accStatus === "deleted" || Boolean(acc.deleted_from_panel_at)) {
+      return;
+    }
+    const isDisplayableStatus = accStatus === "active" || accStatus === "enabled" || accStatus === "approved" || accStatus === "disabled" || accStatus === "expired";
+    const isBlockedByOrder = orderId && nonApprovedOrderIds.has(orderId) || normUuid && nonApprovedOrderUuids.has(normUuid) || normUuid && blockedNonActiveUuids.has(normUuid);
+    if (isDisplayableStatus && !isBlockedByOrder && configUuid && acc.vless_url) {
+      if (rawAccOrderId) {
+        nonDeletedActiveOrderIds.add(rawAccOrderId);
+      }
+      const isTrialAcc = !!(acc.is_trial || orderId.startsWith("TRIAL-"));
+      const cfgRow = vpnConfigByUuid.get(normUuid);
+      const accPanelId = String(acc.panel_identity || "").trim();
+      const cfgPanelId = String(cfgRow?.panel_identity || "").trim();
+      if (accPanelId && cfgPanelId && accPanelId !== cfgPanelId) {
+        conflictingOwnershipUuids.add(normUuid);
+      }
+      const hasConflictIb = conflictingInboundUuids.has(normUuid);
+      const inboundId = hasConflictIb ? null : inboundMap.get(orderId) || inboundMap.get(normUuid) || null;
+      configs.push({
+        orderId: acc.order_id || acc.id,
+        packageName: acc.remark || "FIREVPN Package",
+        configUrl: acc.vless_url,
+        uuid: configUuid,
+        expiryDate: acc.expiry_date || (acc.expiry_time ? new Date(acc.expiry_time).toISOString() : ""),
+        inboundId,
+        trafficLimit: isTrialAcc ? "1GB" : acc.total_bytes > 0 ? `${acc.total_bytes / (1024 * 1024 * 1024)}GB` : "Unlimited",
+        serverNode: acc.server_name || "Singapore",
+        _rawLimit: isTrialAcc ? 1 * 1024 * 1024 * 1024 : acc.total_bytes || 0,
+        isTrial: isTrialAcc,
+        templateId: acc.template_id || null,
+        _dbAccountId: acc.id || null,
+        _dbConfigId: cfgRow?.id || null,
+        _dbStatus: accStatus,
+        _recordPanelIdentity: acc.panel_identity || cfgRow?.panel_identity || null,
+        _recordServerId: acc.server_id || cfgRow?.server_id || null,
+        _persistedInboundId: inboundId,
+        _persistedHasUserId: Boolean(docUserId) && !conflictingOwnershipUuids.has(normUuid),
+        _hasConflictingInboundId: hasConflictIb,
+        _hasConflictingOwnership: conflictingOwnershipUuids.has(normUuid),
+        _legacySource: "vpn_accounts",
+        _storedUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
+        _storedDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
+        _storedUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
+        _hasExplicitStoredCounters: Boolean(
+          acc.up_bytes !== null && acc.up_bytes !== void 0 || acc.down_bytes !== null && acc.down_bytes !== void 0 || acc.used_bytes !== null && acc.used_bytes !== void 0
+        ),
+        _initialStoredUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
+        _initialStoredDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
+        _initialStoredUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
+        _initialLastResetAtMs: parseTimestampToMsSafe(acc.last_traffic_reset_at || acc.traffic_reset_at) || 0,
+        _createdAt: acc.created_at || cfgRow?.created_at || null,
+        _ownerUid: docUserId || userUid || null,
+        _ownerEmail: docEmail || userEmail || null
+      });
+    }
+  });
   const matchedDocs = allOrders.filter((doc) => {
     const data = doc;
     const docUid = String(data.customer_id || data.customerUid || data.customerId || data.uid || data.userId || "").trim();
@@ -21729,6 +21839,265 @@ var getMyConfigs = async (uid, email, _token, options) => {
       ordersByAnyIdMap.set(pubId, list);
     }
   });
+  const rejectedCandidates = [];
+  const seenRejectedCandidateKeys = /* @__PURE__ */ new Set();
+  allOrders.forEach((ord) => {
+    const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
+    const docEmail = String(ord.email || ord.customerEmail || ord.userEmail || "").toLowerCase().trim();
+    const matchesUser = userUid ? docUid === userUid || !docUid && userEmail && docEmail === userEmail : userEmail && docEmail === userEmail;
+    if (!matchesUser) return;
+    const ordRowId = String(ord.id || "").trim();
+    const ordPublicId = String(ord.order_id || "").trim();
+    const primaryGrant = (ordRowId ? grantByOrderId.get(ordRowId) : void 0) || (ordPublicId ? grantByOrderId.get(ordPublicId) : void 0);
+    if (!isOrderRejectedOrRevoked(ord, primaryGrant?.status)) return;
+    const hadProvisionedVpn = Boolean(
+      ord.client_uuid || ord.vless_url || ord.vpn_credentials?.configLink || ord.vpn_credentials?.password || primaryGrant?.client_uuid || ordRowId && vpnConfigOrderIds.has(ordRowId) || ordPublicId && vpnConfigOrderIds.has(ordPublicId) || ordRowId && (vpnAccountsByOrderId.get(ordRowId)?.length || 0) > 0 || ordPublicId && (vpnAccountsByOrderId.get(ordPublicId)?.length || 0) > 0
+    );
+    if (!hadProvisionedVpn) return;
+    const dedupeKey = ordRowId || ordPublicId;
+    if (!dedupeKey || seenRejectedCandidateKeys.has(dedupeKey)) return;
+    seenRejectedCandidateKeys.add(dedupeKey);
+    const allowedOrderKeys = new Set([ordRowId, ordPublicId].filter(Boolean));
+    const linkedNewOrderGrantsMap = /* @__PURE__ */ new Map();
+    const addLinkedGrant = (g) => {
+      if (!g || typeof g !== "object") return;
+      const gType = String(g.grant_type || "new_order").toLowerCase().trim();
+      if (gType !== "new_order") return;
+      const k = String(g.id || `${g.order_id || ""}:${g.client_uuid || ""}:${g.status || ""}`);
+      linkedNewOrderGrantsMap.set(k, g);
+    };
+    if (primaryGrant) addLinkedGrant(primaryGrant);
+    if (ordRowId) (grantsByOrderIdList.get(ordRowId) || []).forEach(addLinkedGrant);
+    if (ordPublicId) (grantsByOrderIdList.get(ordPublicId) || []).forEach(addLinkedGrant);
+    const linkedAccountsMap = /* @__PURE__ */ new Map();
+    const addLinkedAccount = (a) => {
+      if (!a || typeof a !== "object") return;
+      const k = String(a.id || `${a.order_id || ""}:${a.uuid || ""}`);
+      linkedAccountsMap.set(k, a);
+    };
+    if (ordRowId) (vpnAccountsByOrderId.get(ordRowId) || []).forEach(addLinkedAccount);
+    if (ordPublicId) (vpnAccountsByOrderId.get(ordPublicId) || []).forEach(addLinkedAccount);
+    const linkedConfigsMap = /* @__PURE__ */ new Map();
+    const addLinkedConfig = (c) => {
+      if (!c || typeof c !== "object") return;
+      const k = String(c.id || `${c.order_id || ""}:${c.uuid || ""}`);
+      linkedConfigsMap.set(k, c);
+    };
+    if (ordRowId) (vpnConfigsByOrderId.get(ordRowId) || []).forEach(addLinkedConfig);
+    if (ordPublicId) (vpnConfigsByOrderId.get(ordPublicId) || []).forEach(addLinkedConfig);
+    let hasMalformedIdentity = false;
+    const candidateUuids = /* @__PURE__ */ new Set();
+    const inspectRawUuid = (rawVal) => {
+      if (rawVal === void 0 || rawVal === null) return;
+      const trimmed = String(rawVal).trim();
+      if (!trimmed) return;
+      const norm = trimmed.toLowerCase();
+      if (!isWellFormedRejectedCandidateUuid(norm)) {
+        hasMalformedIdentity = true;
+        return;
+      }
+      candidateUuids.add(norm);
+    };
+    inspectRawUuid(ord.client_uuid);
+    inspectRawUuid(ord.vpn_credentials?.password);
+    inspectRawUuid(ord.uuid);
+    inspectRawUuid(extractUuidFromVlessUri(ord.vless_url));
+    inspectRawUuid(extractUuidFromVlessUri(ord.vpn_credentials?.configLink));
+    inspectRawUuid(extractUuidFromVlessUri(ord.configUrl));
+    linkedNewOrderGrantsMap.forEach((g) => inspectRawUuid(g.client_uuid));
+    linkedAccountsMap.forEach((a) => {
+      inspectRawUuid(a.uuid);
+      inspectRawUuid(extractUuidFromVlessUri(a.vless_url));
+    });
+    linkedConfigsMap.forEach((c) => {
+      inspectRawUuid(c.uuid);
+      inspectRawUuid(extractUuidFromVlessUri(c.vless_url || c.config_url));
+    });
+    const initialUuid = !hasMalformedIdentity && candidateUuids.size === 1 ? Array.from(candidateUuids)[0] : "";
+    if (initialUuid) {
+      (vpnAccountsByUuidList.get(initialUuid) || []).forEach(addLinkedAccount);
+      (vpnConfigsByUuidList.get(initialUuid) || []).forEach(addLinkedConfig);
+      (grantsByUuid.get(initialUuid) || []).forEach(addLinkedGrant);
+      linkedNewOrderGrantsMap.forEach((g) => inspectRawUuid(g.client_uuid));
+      linkedAccountsMap.forEach((a) => {
+        inspectRawUuid(a.uuid);
+        inspectRawUuid(extractUuidFromVlessUri(a.vless_url));
+      });
+      linkedConfigsMap.forEach((c) => {
+        inspectRawUuid(c.uuid);
+        inspectRawUuid(extractUuidFromVlessUri(c.vless_url || c.config_url));
+      });
+    }
+    const hasMissingUuid = candidateUuids.size === 0;
+    const hasConflictingUuid = candidateUuids.size > 1;
+    const resolvedUuid = !hasMalformedIdentity && !hasMissingUuid && !hasConflictingUuid ? Array.from(candidateUuids)[0] : "";
+    const allLinkedGrants = Array.from(linkedNewOrderGrantsMap.values());
+    const allLinkedAccounts = Array.from(linkedAccountsMap.values());
+    const allLinkedConfigs = Array.from(linkedConfigsMap.values());
+    const ownerUids = /* @__PURE__ */ new Set();
+    const addOwnerUids = (vals) => {
+      for (const v of vals) {
+        const s = String(v || "").trim();
+        if (s) ownerUids.add(s);
+      }
+    };
+    addOwnerUids([ord.customer_id, ord.customerUid, ord.customerId, ord.uid, ord.userId]);
+    allLinkedGrants.forEach((g) => addOwnerUids([g.user_id, g.customer_id]));
+    allLinkedAccounts.forEach((a) => addOwnerUids([a.user_id]));
+    allLinkedConfigs.forEach((c) => addOwnerUids([c.user_id, c.customer_uid]));
+    let hasOwnershipConflict = Boolean(
+      ownerUids.size > 1 || userUid && Array.from(ownerUids).some((u) => u !== userUid) || resolvedUuid && conflictingOwnershipUuids.has(resolvedUuid) || ordRowId && conflictingOwnershipOrderIds.has(ordRowId) || ordPublicId && conflictingOwnershipOrderIds.has(ordPublicId)
+    );
+    if (!hasOwnershipConflict && ownerUids.size === 0 && userEmail) {
+      const linkedEmails = /* @__PURE__ */ new Set();
+      const addEmail = (v) => {
+        const e = String(v || "").trim().toLowerCase();
+        if (e) linkedEmails.add(e);
+      };
+      addEmail(docEmail);
+      allLinkedAccounts.forEach((a) => addEmail(a.email));
+      if (linkedEmails.size > 1 || linkedEmails.size === 1 && !linkedEmails.has(userEmail)) {
+        hasOwnershipConflict = true;
+      }
+    }
+    let hasOrderAssociationConflict = false;
+    for (const a of allLinkedAccounts) {
+      const aOrd = String(a.order_id || "").trim();
+      if (aOrd && !allowedOrderKeys.has(aOrd)) {
+        hasOrderAssociationConflict = true;
+      }
+    }
+    for (const c of allLinkedConfigs) {
+      const cOrd = String(c.order_id || "").trim();
+      if (cOrd && !allowedOrderKeys.has(cOrd)) {
+        hasOrderAssociationConflict = true;
+      }
+    }
+    for (const g of allLinkedGrants) {
+      const gOrd = String(g.order_id || "").trim();
+      if (gOrd && !allowedOrderKeys.has(gOrd)) {
+        hasOrderAssociationConflict = true;
+      }
+    }
+    if (resolvedUuid) {
+      const sameUuidOrders = ordersByUuidMap.get(resolvedUuid) || [];
+      for (const otherOrd of sameUuidOrders) {
+        if (otherOrd === ord) continue;
+        const otherRowId = String(otherOrd.id || "").trim();
+        const otherPubId = String(otherOrd.order_id || "").trim();
+        if (otherRowId && allowedOrderKeys.has(otherRowId) || otherPubId && allowedOrderKeys.has(otherPubId)) {
+          continue;
+        }
+        const otherPm = parsePaymentMethodJsonSafe(otherOrd.payment_method);
+        const isOtherRenewal = Boolean(otherPm.is_renewal || otherPm.isRenewal || otherPm.extend_uuid);
+        if (!isOtherRenewal && !isOrderRejectedOrRevoked(otherOrd)) {
+          hasOrderAssociationConflict = true;
+        }
+      }
+    }
+    const panelIdentities = /* @__PURE__ */ new Set();
+    const addPanelId = (v) => {
+      const s = String(v || "").trim();
+      if (s) panelIdentities.add(s);
+    };
+    addPanelId(ord.panel_identity);
+    allLinkedGrants.forEach((g) => addPanelId(g.panel_identity));
+    allLinkedAccounts.forEach((a) => addPanelId(a.panel_identity));
+    allLinkedConfigs.forEach((c) => addPanelId(c.panel_identity));
+    if (resolvedUuid) addPanelId(recordedPanelByUuid.get(resolvedUuid));
+    const hasRecordPanelIdentityConflict = panelIdentities.size > 1;
+    const recordPanelIdentity = !hasRecordPanelIdentityConflict && panelIdentities.size === 1 ? Array.from(panelIdentities)[0] : "";
+    const inboundIds = /* @__PURE__ */ new Set();
+    let hasMalformedInboundId = false;
+    const addInboundId = (rawVal) => {
+      if (rawVal === void 0 || rawVal === null || rawVal === "" || rawVal === 0 || rawVal === "0") {
+        return;
+      }
+      const num = Number(rawVal);
+      if (!Number.isInteger(num) || num <= 0) {
+        hasMalformedInboundId = true;
+        return;
+      }
+      inboundIds.add(num);
+    };
+    addInboundId(ord.inbound_id);
+    allLinkedGrants.forEach((g) => addInboundId(g.inbound_id));
+    allLinkedAccounts.forEach((a) => addInboundId(a.inbound_id));
+    allLinkedConfigs.forEach((c) => addInboundId(c.inbound_id));
+    const hasConflictingInboundId = Boolean(
+      inboundIds.size > 1 || resolvedUuid && conflictingInboundUuids.has(resolvedUuid)
+    );
+    const expectedInboundId = !hasConflictingInboundId && !hasMalformedInboundId && inboundIds.size === 1 ? Array.from(inboundIds)[0] : null;
+    const rowBelongsToOwner = (rowUids, rowEmail) => {
+      const nonEmpty = rowUids.map((u) => String(u || "").trim()).filter(Boolean);
+      if (userUid) {
+        if (nonEmpty.length > 0) {
+          return nonEmpty.every((u) => u === userUid);
+        }
+        const e2 = String(rowEmail || "").trim().toLowerCase();
+        return Boolean(userEmail && e2 && e2 === userEmail);
+      }
+      const e = String(rowEmail || "").trim().toLowerCase();
+      return Boolean(userEmail && e && e === userEmail);
+    };
+    const hasDurableDeletedAccountRow = allLinkedAccounts.some((a) => {
+      const st = String(a.status || "").toLowerCase().trim();
+      const isDel = st === "deleted" || Boolean(a.deleted_from_panel_at);
+      return isDel && rowBelongsToOwner([a.user_id], a.email);
+    });
+    const hasDurableDeletedConfigRow = allLinkedConfigs.some((c) => {
+      const st = String(c.status || "").toLowerCase().trim();
+      const isDel = st === "deleted" || Boolean(c.deleted_from_panel_at);
+      return isDel && rowBelongsToOwner([c.customer_uid, c.user_id]);
+    });
+    const hasNonDeletedLinkedAccountRow = allLinkedAccounts.some((a) => {
+      const st = String(a.status || "").toLowerCase().trim();
+      return !(st === "deleted" || Boolean(a.deleted_from_panel_at));
+    });
+    const hasNonDeletedLinkedConfigRow = allLinkedConfigs.some((c) => {
+      const st = String(c.status || "").toLowerCase().trim();
+      return !(st === "deleted" || Boolean(c.deleted_from_panel_at));
+    });
+    const hasMixedDeletionStateConflict = Boolean(
+      resolvedUuid && mixedDeletionStateUuids.has(resolvedUuid) || (hasDurableDeletedAccountRow || hasDurableDeletedConfigRow) && (hasNonDeletedLinkedAccountRow || hasNonDeletedLinkedConfigRow)
+    );
+    const hasIdentityOrConflictFailure = Boolean(
+      hasMissingUuid || hasMalformedIdentity || hasConflictingUuid || hasOwnershipConflict || hasOrderAssociationConflict || hasRecordPanelIdentityConflict || hasMixedDeletionStateConflict
+    );
+    if (hasMixedDeletionStateConflict && resolvedUuid) {
+      confirmedDeletedUuids.delete(resolvedUuid);
+      ownerVerifiedDeletedUuids.delete(resolvedUuid);
+    }
+    const hasValidDurableDeletionTombstone = Boolean(
+      !hasIdentityOrConflictFailure && !hasMixedDeletionStateConflict && !hasNonDeletedLinkedAccountRow && !hasNonDeletedLinkedConfigRow && resolvedUuid && (hasDurableDeletedAccountRow || hasDurableDeletedConfigRow) && ownerVerifiedDeletedUuids.has(resolvedUuid)
+    );
+    if (hasValidDurableDeletionTombstone) {
+      confirmedDeletedUuids.add(resolvedUuid);
+      if (ordRowId && !nonDeletedActiveOrderIds.has(ordRowId)) {
+        confirmedDeletedOrderIds.add(ordRowId);
+      }
+      if (ordPublicId && !nonDeletedActiveOrderIds.has(ordPublicId)) {
+        confirmedDeletedOrderIds.add(ordPublicId);
+      }
+      const syntheticId = `rejected-${ordRowId || ordPublicId}`;
+      if ((!ordRowId || !nonDeletedActiveOrderIds.has(ordRowId)) && (!ordPublicId || !nonDeletedActiveOrderIds.has(ordPublicId))) {
+        confirmedDeletedOrderIds.add(syntheticId);
+      }
+    }
+    rejectedCandidates.push({
+      ord,
+      primaryGrant,
+      ordRowId,
+      ordPublicId,
+      resolvedUuid,
+      expectedInboundId,
+      recordPanelIdentity,
+      hasConflictingInboundId,
+      hasMalformedInboundId,
+      hasIdentityOrConflictFailure,
+      hasValidDurableDeletionTombstone
+    });
+  });
   confirmedDeletedUuids.forEach((delUuid) => {
     purgeClientTrafficCacheByUuid(delUuid);
   });
@@ -21745,6 +22114,13 @@ var getMyConfigs = async (uid, email, _token, options) => {
         confirmedDeletedUuids.add(normUuid);
         blockedNonActiveUuids.add(normUuid);
         purgeClientTrafficCacheByUuid(normUuid);
+      }
+    }
+  });
+  rejectedCandidates.forEach((rc) => {
+    if (rc.resolvedUuid && !rc.hasIdentityOrConflictFailure && !rc.hasValidDurableDeletionTombstone) {
+      if (!initialMutationStateByUuid.has(rc.resolvedUuid)) {
+        initialMutationStateByUuid.set(rc.resolvedUuid, getClientTrafficMutationState(rc.resolvedUuid));
       }
     }
   });
@@ -22060,8 +22436,15 @@ var getMyConfigs = async (uid, email, _token, options) => {
         requireSharedFallbackVerification: false
       });
     });
+    const hasUnmatchedRejectedConfigForPanelWideCheck = rejectedCandidates.some((rc) => {
+      if (rc.hasValidDurableDeletionTombstone || rc.hasIdentityOrConflictFailure || !rc.resolvedUuid) {
+        return false;
+      }
+      if (duplicateLiveUuids.has(rc.resolvedUuid)) return false;
+      return !liveClientByUuid.has(rc.resolvedUuid);
+    });
     const canRunPanelWideVerification = Boolean(options?.fetchUncachedLiveInboundsListFn) || Boolean(options?.getInboundsFn) || !options?.getCachedInboundsFn && !options?.getLiveInboundFn;
-    if (hasUnmatchedConfigForPanelWideCheck && canRunPanelWideVerification && !liveFullListFetched && !coldStartTimedOut && !coldStartFailed && !liveInboundTimedOut && !hasMalformedLiveInbound) {
+    if ((hasUnmatchedConfigForPanelWideCheck || hasUnmatchedRejectedConfigForPanelWideCheck) && canRunPanelWideVerification && !liveFullListFetched && !coldStartTimedOut && !coldStartFailed && !liveInboundTimedOut && !hasMalformedLiveInbound) {
       const remainingForPanelWideMs = getRemainingCustomerBudgetMs();
       const panelWideWaitMs = Math.min(requestedLiveInboundMs, remainingForPanelWideMs);
       if (panelWideWaitMs >= 20) {
@@ -22787,29 +23170,79 @@ var getMyConfigs = async (uid, email, _token, options) => {
       });
     }
     const dbTime = Date.now() - dbStart;
-    const seenRejectedOrderKeys = /* @__PURE__ */ new Set();
     const rejectedConfigs = [];
-    allOrders.forEach((ord) => {
-      const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
-      const docEmail = String(ord.email || ord.customerEmail || ord.userEmail || "").toLowerCase().trim();
-      const matchesUser = userUid ? docUid === userUid || !docUid && userEmail && docEmail === userEmail : userEmail && docEmail === userEmail;
-      if (!matchesUser) return;
-      const ordRowId = String(ord.id || "").trim();
-      const ordPublicId = String(ord.order_id || "").trim();
-      const grant = ordRowId ? grantByOrderId.get(ordRowId) : void 0;
-      if (!isOrderRejectedOrRevoked(ord, grant?.status)) return;
-      const hadProvisionedVpn = Boolean(
-        ord.client_uuid || ord.vless_url || ord.vpn_credentials?.configLink || ord.vpn_credentials?.password || grant?.client_uuid || ordRowId && vpnConfigOrderIds.has(ordRowId) || ordPublicId && vpnConfigOrderIds.has(ordPublicId)
+    rejectedCandidates.forEach((rc) => {
+      if (rc.hasValidDurableDeletionTombstone) {
+        return;
+      }
+      if (rc.hasIdentityOrConflictFailure || !rc.resolvedUuid) {
+        rejectedConfigs.push(
+          buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+            panelStatusVerified: false,
+            panelWideAbsentVerified: false,
+            panelAbsenceClassification: null,
+            panelProvenanceVerified: false
+          })
+        );
+        return;
+      }
+      const hasRuntimePanelIdentityConflict = Boolean(
+        rc.recordPanelIdentity && resolvedPanelIdentity && rc.recordPanelIdentity !== resolvedPanelIdentity
       );
-      if (!hadProvisionedVpn) return;
-      const dedupeKey = ordRowId || ordPublicId;
-      if (!dedupeKey || seenRejectedOrderKeys.has(dedupeKey)) return;
-      seenRejectedOrderKeys.add(dedupeKey);
-      rejectedConfigs.push(buildRejectedVpnDisplayConfig(ord, grant));
+      const panelProvenanceVerified = Boolean(
+        !hasRuntimePanelIdentityConflict && rc.recordPanelIdentity && resolvedPanelIdentity && rc.recordPanelIdentity === resolvedPanelIdentity
+      );
+      const liveHit = !duplicateLiveUuids.has(rc.resolvedUuid) ? liveClientByUuid.get(rc.resolvedUuid) : void 0;
+      if (liveHit && !hasRuntimePanelIdentityConflict) {
+        rejectedConfigs.push(
+          buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+            panelStatusVerified: true,
+            panelWideAbsentVerified: false,
+            panelAbsenceClassification: null,
+            panelProvenanceVerified
+          })
+        );
+        return;
+      }
+      const currentMutationState = getClientTrafficMutationState(rc.resolvedUuid);
+      const initialMutationState = initialMutationStateByUuid.get(rc.resolvedUuid);
+      const rejectedMutationStateEvictedMidFlight = Boolean(
+        !currentMutationState.present && (initialMutationState?.present || afterTrafficEpochSnap.maxEvictedEpoch > initialTrafficEpochSnap.currentEpoch || afterTrafficEpochSnap.maxEvictedEpoch > initialTrafficEpochSnap.maxEvictedEpoch)
+      );
+      const rejectedMutationOccurredMidFlight = currentMutationState.seq !== (initialMutationState?.seq ?? 0) || rejectedMutationStateEvictedMidFlight;
+      const expectedInboundVerifiedInPanelWideSnapshot = Boolean(
+        !rc.hasConflictingInboundId && !rc.hasMalformedInboundId && (rc.expectedInboundId !== null && rc.expectedInboundId > 0 ? panelWideInboundIds.has(rc.expectedInboundId) && !failedLiveInboundFetchIds.has(rc.expectedInboundId) : failedLiveInboundFetchIds.size === 0)
+      );
+      const panelWideAbsentCleanlyConfirmed = Boolean(
+        !liveHit && panelWideSnapshotCompleteAndClean && expectedInboundVerifiedInPanelWideSnapshot && !hasRuntimePanelIdentityConflict && !duplicateLiveUuids.has(rc.resolvedUuid) && !rejectedMutationStateEvictedMidFlight && !rejectedMutationOccurredMidFlight
+      );
+      if (panelWideAbsentCleanlyConfirmed && panelProvenanceVerified) {
+        return;
+      }
+      if (panelWideAbsentCleanlyConfirmed && !panelProvenanceVerified) {
+        rejectedConfigs.push(
+          buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+            panelStatusVerified: false,
+            panelWideAbsentVerified: false,
+            panelAbsenceClassification: "absent_from_current_panel_unverified_provenance",
+            panelProvenanceVerified: false
+          })
+        );
+        return;
+      }
+      rejectedConfigs.push(
+        buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+          panelStatusVerified: false,
+          panelWideAbsentVerified: false,
+          panelAbsenceClassification: null,
+          panelProvenanceVerified
+        })
+      );
     });
     return {
       configs: [...finalConfigs, ...rejectedConfigs],
       deletedUuids: Array.from(confirmedDeletedUuids),
+      deletedOrderIds: Array.from(confirmedDeletedOrderIds),
       legacyReconciliationRecords,
       dbTime
     };
@@ -23643,10 +24076,10 @@ var getMyConfigs2 = async (req, res) => {
       res.status(401).json({ success: false, error: "Unauthorized: No UID found" });
       return;
     }
-    const { configs, deletedUuids, dbTime } = await getMyConfigs(uid, email, token);
+    const { configs, deletedUuids, deletedOrderIds, dbTime } = await getMyConfigs(uid, email, token);
     const totalTime = Date.now() - reqStart;
     console.log(`[API Performance] [GET /api/vpn/my-configs] Request finished | Total Execution: ${totalTime}ms | Database Time: ${dbTime}ms | 3X-UI Time: 0ms`);
-    res.json({ success: true, configs, deletedUuids });
+    res.json({ success: true, configs, deletedUuids, deletedOrderIds });
   } catch (error) {
     const totalTime = Date.now() - reqStart;
     console.error(`[API Performance] [GET /api/vpn/my-configs] Request failed after ${totalTime}ms:`, error);

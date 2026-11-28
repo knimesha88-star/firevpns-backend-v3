@@ -1061,12 +1061,51 @@ export const isOrderRejectedOrRevoked = (ord: any, grantStatus?: string | null):
   );
 };
 
+export interface RejectedVpnDisplayVerificationState {
+  panelStatusVerified?: boolean;
+  panelWideAbsentVerified?: boolean;
+  panelAbsenceClassification?: PanelAbsenceClassification;
+  panelProvenanceVerified?: boolean;
+}
+
+const extractUuidFromVlessUri = (rawUrl: any): string => {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || !trimmed.toLowerCase().startsWith('vless://')) return '';
+  const withoutScheme = trimmed.slice('vless://'.length);
+  const atIdx = withoutScheme.indexOf('@');
+  if (atIdx <= 0) return '';
+  return withoutScheme.slice(0, atIdx).trim().toLowerCase();
+};
+
+const REJECTED_UUID_PLACEHOLDERS = new Set([
+  'null',
+  'undefined',
+  'none',
+  'n/a',
+  'na',
+  'unavailable',
+  'invalid',
+  'malformed',
+]);
+
+const isWellFormedRejectedCandidateUuid = (raw: string): boolean => {
+  const norm = String(raw || '').trim().toLowerCase();
+  if (!norm || norm.length < 6 || norm.length > 128) return false;
+  if (REJECTED_UUID_PLACEHOLDERS.has(norm)) return false;
+  if (/[\s@/?#]/.test(norm) || norm.includes('://')) return false;
+  return /^[a-z0-9][a-z0-9._:-]{4,126}[a-z0-9]$/i.test(norm);
+};
+
 /**
  * Builds a strictly redacted display-only VPN configuration card for a rejected/revoked order.
  * Never exposes usable VPN credentials (UUID, VLESS URI, subscription URL, host/port, passwords, or Hysteria auth)
  * and always enforces Disabled status regardless of 3X-UI state.
  */
-export const buildRejectedVpnDisplayConfig = (ord: any, grant?: any): Record<string, any> => {
+export const buildRejectedVpnDisplayConfig = (
+  ord: any,
+  grant?: any,
+  verification?: RejectedVpnDisplayVerificationState
+): Record<string, any> => {
   let pmJson: any = {};
   try {
     pmJson =
@@ -1100,6 +1139,13 @@ export const buildRejectedVpnDisplayConfig = (ord: any, grant?: any): Record<str
       : 'Unavailable';
   const rejectedQuotaVerified = rawTrafficLimitText !== 'Unavailable';
 
+  const resolvedPanelStatusVerified =
+    verification?.panelStatusVerified !== undefined ? Boolean(verification.panelStatusVerified) : true;
+  const resolvedPanelWideAbsentVerified = verification?.panelWideAbsentVerified === true;
+  const resolvedPanelAbsenceClassification: PanelAbsenceClassification =
+    verification?.panelAbsenceClassification ?? null;
+  const resolvedPanelProvenanceVerified = verification?.panelProvenanceVerified === true;
+
   return {
     id: `rejected-${orderDocId || displayOrderId}`,
     orderId: displayOrderId,
@@ -1126,7 +1172,7 @@ export const buildRejectedVpnDisplayConfig = (ord: any, grant?: any): Record<str
     quotaVerified: rejectedQuotaVerified,
     usedTrafficKnown: false,
     remainingTrafficKnown: false,
-    panelStatusVerified: true,
+    panelStatusVerified: resolvedPanelStatusVerified,
     statusReason: 'payment_rejected',
     totalTrafficBytes: 0,
     remainingTrafficBytes: 0,
@@ -1153,9 +1199,9 @@ export const buildRejectedVpnDisplayConfig = (ord: any, grant?: any): Record<str
     rejectionReason: safeReason,
     trafficResetEligible: false,
     isUnlimitedPlan: false,
-    panelWideAbsentVerified: false,
-    panelAbsenceClassification: null,
-    panelProvenanceVerified: false,
+    panelWideAbsentVerified: resolvedPanelWideAbsentVerified,
+    panelAbsenceClassification: resolvedPanelAbsenceClassification,
+    panelProvenanceVerified: resolvedPanelProvenanceVerified,
   };
 };
 
@@ -1201,6 +1247,7 @@ export const getMyConfigs = async (
 ): Promise<{
   configs: any[];
   deletedUuids: string[];
+  deletedOrderIds: string[];
   legacyReconciliationRecords: LegacyReconciliationRecord[];
   dbTime: number;
 }> => {
@@ -1212,7 +1259,7 @@ export const getMyConfigs = async (
   const nowMs = options?.nowMs ?? Date.now();
 
   if (!userUid && !userEmail) {
-    return { configs: [], deletedUuids: [], legacyReconciliationRecords: [], dbTime: 0 };
+    return { configs: [], deletedUuids: [], deletedOrderIds: [], legacyReconciliationRecords: [], dbTime: 0 };
   }
 
   // Shared bounded customer HTTP request deadline across initial Supabase queries, panel identity resolution,
@@ -1318,6 +1365,10 @@ export const getMyConfigs = async (
   const recordedOwnerUidByUuid = new Map<string, string>();
   const recordedPanelByUuid = new Map<string, string>();
   const conflictingOwnershipUuids = new Set<string>();
+  const conflictingOwnershipOrderIds = new Set<string>();
+  const ownerVerifiedDeletedUuids = new Set<string>();
+  const confirmedDeletedOrderIds = new Set<string>();
+  const nonDeletedActiveOrderIds = new Set<string>();
 
   const recordInboundForUuidAndOrder = (normUuid: string, orderId: string, rawIbId: any) => {
     const ibId = Number(rawIbId);
@@ -1414,12 +1465,27 @@ export const getMyConfigs = async (
   const vpnConfigsData = Array.from(vpnConfigsMap.values());
   const confirmedDeletedUuids = new Set<string>();
   const blockedNonActiveUuids = new Set<string>();
+  const deletedLinkedUuids = new Set<string>();
+  const nonDeletedLinkedUuids = new Set<string>();
+  const ownerVerifiedDeletedCandidateUuids = new Set<string>();
   const vpnConfigOrderIds = new Set<string>();
   const vpnConfigByUuid = new Map<string, any>();
+  const vpnConfigsByOrderId = new Map<string, any[]>();
+  const vpnConfigsByUuidList = new Map<string, any[]>();
 
   vpnConfigsData.forEach(cfg => {
     const normUuid = cfg.uuid ? String(cfg.uuid).trim().toLowerCase() : '';
     const ordIdStr = cfg.order_id ? String(cfg.order_id).trim() : '';
+    const cfgOwnerUids = Array.from(
+      new Set([cfg.user_id, cfg.customer_uid].map((u) => String(u || '').trim()).filter(Boolean))
+    );
+    const hasCfgOwnerConflict = Boolean(
+      cfgOwnerUids.length > 1 || (userUid && cfgOwnerUids.some((u) => u !== userUid))
+    );
+    if (hasCfgOwnerConflict) {
+      if (normUuid) conflictingOwnershipUuids.add(normUuid);
+      if (ordIdStr) conflictingOwnershipOrderIds.add(ordIdStr);
+    }
     if (normUuid) {
       if (vpnConfigByUuid.has(normUuid)) {
         const prevCfg = vpnConfigByUuid.get(normUuid);
@@ -1429,27 +1495,49 @@ export const getMyConfigs = async (
         }
       }
       vpnConfigByUuid.set(normUuid, cfg);
+      const list = vpnConfigsByUuidList.get(normUuid) || [];
+      list.push(cfg);
+      vpnConfigsByUuidList.set(normUuid, list);
     }
     if (ordIdStr) {
       vpnConfigOrderIds.add(ordIdStr);
+      const ordList = vpnConfigsByOrderId.get(ordIdStr) || [];
+      ordList.push(cfg);
+      vpnConfigsByOrderId.set(ordIdStr, ordList);
     }
     recordOwnershipMetadata(normUuid, [cfg.user_id, cfg.customer_uid], cfg.panel_identity);
     const cfgStatus = String(cfg.status || '').toLowerCase().trim();
     const isDeleted = cfgStatus === 'deleted' || Boolean(cfg.deleted_from_panel_at);
     if (isDeleted && normUuid) {
-      confirmedDeletedUuids.add(normUuid);
-      blockedNonActiveUuids.add(normUuid);
+      deletedLinkedUuids.add(normUuid);
+      if (!hasCfgOwnerConflict && !conflictingOwnershipUuids.has(normUuid)) {
+        ownerVerifiedDeletedCandidateUuids.add(normUuid);
+      }
+    } else if (!isDeleted && normUuid && !hasCfgOwnerConflict) {
+      nonDeletedLinkedUuids.add(normUuid);
     }
     // IMPORTANT: Keep 'disabled' and 'expired' configs visible so disabled clients show red Disabled
-    // status and expired/exhausted clients keep their renewal options. Only exclude deleted/rejected/pending/revoked.
+    // status and expired/exhausted clients keep their renewal options. Only block non-deleted
+    // rejected/cancelled/pending/revoked here; deleted UUIDs are finalized after both vpn_configs
+    // and vpn_accounts are inspected so mixed deleted+non-deleted records fail safe.
     if (
-      cfgStatus === 'deleted' ||
-      cfgStatus === 'rejected' ||
-      cfgStatus === 'cancelled' ||
-      cfgStatus === 'pending' ||
-      cfgStatus === 'revoked'
+      !isDeleted &&
+      (cfgStatus === 'rejected' ||
+        cfgStatus === 'cancelled' ||
+        cfgStatus === 'pending' ||
+        cfgStatus === 'revoked')
     ) {
       if (normUuid) blockedNonActiveUuids.add(normUuid);
+    } else if (
+      ordIdStr &&
+      !isDeleted &&
+      (cfgStatus === 'active' ||
+        cfgStatus === 'enabled' ||
+        cfgStatus === 'approved' ||
+        cfgStatus === 'disabled' ||
+        cfgStatus === 'expired')
+    ) {
+      nonDeletedActiveOrderIds.add(ordIdStr);
     }
     recordInboundForUuidAndOrder(normUuid, ordIdStr, cfg.inbound_id);
   });
@@ -1490,6 +1578,8 @@ export const getMyConfigs = async (
           const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || '').trim().toLowerCase();
           if (userUid && docUid && docUid !== userUid) {
             if (cUuid) conflictingOwnershipUuids.add(cUuid);
+            if (ord.id) conflictingOwnershipOrderIds.add(String(ord.id).trim());
+            if (ord.order_id) conflictingOwnershipOrderIds.add(String(ord.order_id).trim());
             return;
           }
           // Only include email-matched rows when they belong to this UID or have no UID recorded
@@ -1607,6 +1697,117 @@ export const getMyConfigs = async (
     }
   }
 
+  const configs: any[] = [];
+  const vpnAccountByUuid = new Map<string, any>();
+  const vpnAccountsByOrderId = new Map<string, any[]>();
+  const vpnAccountsByUuidList = new Map<string, any[]>();
+  const ownerMatchedVpnAccs: any[] = [];
+
+  // 1. Query vpn_accounts table using authenticated UID first (Pass 1 indexes records and detects
+  //    mixed deleted + non-deleted sibling states BEFORE finalizing UUID-level deletion sets).
+  try {
+    let vpnAccs: any[] = [];
+    if (userUid) {
+      const byUidRes: any = await runRequiredCustomerStage('vpn_accounts_by_uid_query', () =>
+        db.from('vpn_accounts').select('*').eq('user_id', userUid).order('created_at', { ascending: false })
+      );
+      if (byUidRes?.error) {
+        throw createCustomerQueryFailureError('vpn_accounts_by_uid_query', byUidRes.error);
+      }
+      if (Array.isArray(byUidRes?.data)) vpnAccs = byUidRes.data;
+    }
+    if (vpnAccs.length === 0 && userEmail) {
+      const byEmailRes: any = await runRequiredCustomerStage('vpn_accounts_by_email_query', () =>
+        db.from('vpn_accounts').select('*').eq('email', userEmail).order('created_at', { ascending: false })
+      );
+      if (byEmailRes?.error) {
+        throw createCustomerQueryFailureError('vpn_accounts_by_email_query', byEmailRes.error);
+      }
+      const byEmail = byEmailRes?.data;
+      if (Array.isArray(byEmail)) {
+        // Only accept records that either match userUid or have no conflicting user_id
+        vpnAccs = byEmail.filter(acc => {
+          const docUserId = String(acc.user_id || '').trim();
+          const accUuid = String(acc.uuid || '').trim().toLowerCase();
+          if (userUid && docUserId && docUserId !== userUid) {
+            if (accUuid) conflictingOwnershipUuids.add(accUuid);
+            if (acc.order_id) conflictingOwnershipOrderIds.add(String(acc.order_id).trim());
+            return false;
+          }
+          return !userUid || !docUserId || docUserId === userUid;
+        });
+      }
+    }
+
+    if (vpnAccs && Array.isArray(vpnAccs)) {
+      vpnAccs.forEach(acc => {
+        const docUserId = String(acc.user_id || '').trim();
+        const docEmail = String(acc.email || '').toLowerCase().trim();
+        const configUuid = String(acc.uuid || '').trim();
+        const normUuid = configUuid.toLowerCase();
+        recordOwnershipMetadata(normUuid, [docUserId], acc.panel_identity);
+        const rawAccOrderId = String(acc.order_id || '').trim();
+        const orderId = String(acc.order_id || acc.id || '').trim();
+        recordInboundForUuidAndOrder(normUuid, orderId, acc.inbound_id);
+
+        if (userUid && docUserId && docUserId !== userUid) {
+          if (normUuid) conflictingOwnershipUuids.add(normUuid);
+          if (rawAccOrderId) conflictingOwnershipOrderIds.add(rawAccOrderId);
+          return;
+        }
+
+        const matchesUser = userUid
+          ? (docUserId === userUid || (!docUserId && userEmail && docEmail === userEmail))
+          : (userEmail && docEmail === userEmail);
+
+        if (!matchesUser) return;
+
+        ownerMatchedVpnAccs.push(acc);
+        const accStatus = String(acc.status || 'active').toLowerCase().trim();
+        const isAccDeleted = accStatus === 'deleted' || Boolean(acc.deleted_from_panel_at);
+
+        if (normUuid) {
+          vpnAccountByUuid.set(normUuid, acc);
+          const list = vpnAccountsByUuidList.get(normUuid) || [];
+          list.push(acc);
+          vpnAccountsByUuidList.set(normUuid, list);
+          if (isAccDeleted) {
+            deletedLinkedUuids.add(normUuid);
+            if (!conflictingOwnershipUuids.has(normUuid)) {
+              ownerVerifiedDeletedCandidateUuids.add(normUuid);
+            }
+          } else {
+            nonDeletedLinkedUuids.add(normUuid);
+          }
+        }
+        if (rawAccOrderId) {
+          const ordList = vpnAccountsByOrderId.get(rawAccOrderId) || [];
+          ordList.push(acc);
+          vpnAccountsByOrderId.set(rawAccOrderId, ordList);
+        }
+      });
+    }
+  } catch (err: any) {
+    throw createCustomerQueryFailureError('vpn_accounts_query', err);
+  }
+
+  // Reconcile deletion-state conflicts across vpn_configs + vpn_accounts BEFORE finalizing
+  // confirmedDeletedUuids / ownerVerifiedDeletedUuids / blockedNonActiveUuids so an earlier
+  // UUID-level deletion filter can NEVER bypass mixed deleted + non-deleted sibling protection.
+  const mixedDeletionStateUuids = new Set<string>();
+  deletedLinkedUuids.forEach((normUuid) => {
+    if (nonDeletedLinkedUuids.has(normUuid)) {
+      mixedDeletionStateUuids.add(normUuid);
+      return;
+    }
+    confirmedDeletedUuids.add(normUuid);
+    blockedNonActiveUuids.add(normUuid);
+    if (ownerVerifiedDeletedCandidateUuids.has(normUuid) && !conflictingOwnershipUuids.has(normUuid)) {
+      ownerVerifiedDeletedUuids.add(normUuid);
+    }
+  });
+
+  // Classify non-approved / rejected / revoked orders AFTER deletion sets are reconciled
   allOrders.forEach(ord => {
     const rawStatus = String(ord.status || '').toLowerCase().trim();
     const ordUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || '').trim();
@@ -1636,143 +1837,88 @@ export const getMyConfigs = async (
     }
   });
 
-  const configs: any[] = [];
-  const vpnAccountByUuid = new Map<string, any>();
+  // Pass 2 over owner-matched vpn_accounts to build displayable non-deleted usable configs
+  ownerMatchedVpnAccs.forEach(acc => {
+    const docUserId = String(acc.user_id || '').trim();
+    const docEmail = String(acc.email || '').toLowerCase().trim();
+    const configUuid = String(acc.uuid || '').trim();
+    const normUuid = configUuid.toLowerCase();
+    const rawAccOrderId = String(acc.order_id || '').trim();
+    const orderId = String(acc.order_id || acc.id || '').trim();
+    const accStatus = String(acc.status || 'active').toLowerCase().trim();
 
-  // 1. Query vpn_accounts table using authenticated UID first
-  try {
-    let vpnAccs: any[] = [];
-    if (userUid) {
-      const byUidRes: any = await runRequiredCustomerStage('vpn_accounts_by_uid_query', () =>
-        db.from('vpn_accounts').select('*').eq('user_id', userUid).order('created_at', { ascending: false })
-      );
-      if (byUidRes?.error) {
-        throw createCustomerQueryFailureError('vpn_accounts_by_uid_query', byUidRes.error);
-      }
-      if (Array.isArray(byUidRes?.data)) vpnAccs = byUidRes.data;
-    }
-    if (vpnAccs.length === 0 && userEmail) {
-      const byEmailRes: any = await runRequiredCustomerStage('vpn_accounts_by_email_query', () =>
-        db.from('vpn_accounts').select('*').eq('email', userEmail).order('created_at', { ascending: false })
-      );
-      if (byEmailRes?.error) {
-        throw createCustomerQueryFailureError('vpn_accounts_by_email_query', byEmailRes.error);
-      }
-      const byEmail = byEmailRes?.data;
-      if (Array.isArray(byEmail)) {
-        // Only accept records that either match userUid or have no conflicting user_id
-        vpnAccs = byEmail.filter(acc => {
-          const docUserId = String(acc.user_id || '').trim();
-          const accUuid = String(acc.uuid || '').trim().toLowerCase();
-          if (userUid && docUserId && docUserId !== userUid) {
-            if (accUuid) conflictingOwnershipUuids.add(accUuid);
-            return false;
-          }
-          return !userUid || !docUserId || docUserId === userUid;
-        });
-      }
+    if (accStatus === 'deleted' || Boolean(acc.deleted_from_panel_at)) {
+      return;
     }
 
-    if (vpnAccs && Array.isArray(vpnAccs)) {
-      vpnAccs.forEach(acc => {
-        const docUserId = String(acc.user_id || '').trim();
-        const docEmail = String(acc.email || '').toLowerCase().trim();
-        const configUuid = String(acc.uuid || '').trim();
-        const normUuid = configUuid.toLowerCase();
-        recordOwnershipMetadata(normUuid, [docUserId], acc.panel_identity);
-        const orderId = String(acc.order_id || acc.id || '').trim();
-        recordInboundForUuidAndOrder(normUuid, orderId, acc.inbound_id);
+    // Keep active, disabled, and expired VPN accounts visible (disabled shows red Disabled; expired stays renewable)
+    const isDisplayableStatus =
+      accStatus === 'active' ||
+      accStatus === 'enabled' ||
+      accStatus === 'approved' ||
+      accStatus === 'disabled' ||
+      accStatus === 'expired';
 
-        const matchesUser = userUid
-          ? (docUserId === userUid || (!docUserId && userEmail && docEmail === userEmail))
-          : (userEmail && docEmail === userEmail);
+    const isBlockedByOrder =
+      (orderId && nonApprovedOrderIds.has(orderId)) ||
+      (normUuid && nonApprovedOrderUuids.has(normUuid)) ||
+      (normUuid && blockedNonActiveUuids.has(normUuid));
 
-        if (!matchesUser) return;
+    if (isDisplayableStatus && !isBlockedByOrder && configUuid && acc.vless_url) {
+      if (rawAccOrderId) {
+        nonDeletedActiveOrderIds.add(rawAccOrderId);
+      }
+      const isTrialAcc = !!(acc.is_trial || orderId.startsWith('TRIAL-'));
+      const cfgRow = vpnConfigByUuid.get(normUuid);
+      const accPanelId = String(acc.panel_identity || '').trim();
+      const cfgPanelId = String(cfgRow?.panel_identity || '').trim();
+      if (accPanelId && cfgPanelId && accPanelId !== cfgPanelId) {
+        conflictingOwnershipUuids.add(normUuid);
+      }
+      const hasConflictIb = conflictingInboundUuids.has(normUuid);
+      const inboundId = hasConflictIb ? null : (inboundMap.get(orderId) || inboundMap.get(normUuid) || null);
 
-        const accStatus = String(acc.status || 'active').toLowerCase().trim();
-
-        if (normUuid) {
-          vpnAccountByUuid.set(normUuid, acc);
-        }
-
-        // Confirmed deleted accounts are ALWAYS excluded and never resurrected
-        if (accStatus === 'deleted' || Boolean(acc.deleted_from_panel_at)) {
-          if (normUuid) {
-            confirmedDeletedUuids.add(normUuid);
-            blockedNonActiveUuids.add(normUuid);
-          }
-          return;
-        }
-
-        // Keep active, disabled, and expired VPN accounts visible (disabled shows red Disabled; expired stays renewable)
-        const isDisplayableStatus =
-          accStatus === 'active' ||
-          accStatus === 'enabled' ||
-          accStatus === 'approved' ||
-          accStatus === 'disabled' ||
-          accStatus === 'expired';
-
-        const isBlockedByOrder =
-          (orderId && nonApprovedOrderIds.has(orderId)) ||
-          (normUuid && nonApprovedOrderUuids.has(normUuid)) ||
-          (normUuid && blockedNonActiveUuids.has(normUuid));
-
-        if (isDisplayableStatus && !isBlockedByOrder && configUuid && acc.vless_url) {
-          const isTrialAcc = !!(acc.is_trial || orderId.startsWith('TRIAL-'));
-          const cfgRow = vpnConfigByUuid.get(normUuid);
-          const accPanelId = String(acc.panel_identity || '').trim();
-          const cfgPanelId = String(cfgRow?.panel_identity || '').trim();
-          if (accPanelId && cfgPanelId && accPanelId !== cfgPanelId) {
-            conflictingOwnershipUuids.add(normUuid);
-          }
-          const hasConflictIb = conflictingInboundUuids.has(normUuid);
-          const inboundId = hasConflictIb ? null : (inboundMap.get(orderId) || inboundMap.get(normUuid) || null);
-
-          configs.push({
-            orderId: acc.order_id || acc.id,
-            packageName: acc.remark || 'FIREVPN Package',
-            configUrl: acc.vless_url,
-            uuid: configUuid,
-            expiryDate: acc.expiry_date || (acc.expiry_time ? new Date(acc.expiry_time).toISOString() : ''),
-            inboundId,
-            trafficLimit: isTrialAcc ? '1GB' : (acc.total_bytes > 0 ? `${acc.total_bytes / (1024 * 1024 * 1024)}GB` : 'Unlimited'),
-            serverNode: acc.server_name || 'Singapore',
-            _rawLimit: isTrialAcc ? 1 * 1024 * 1024 * 1024 : (acc.total_bytes || 0),
-            isTrial: isTrialAcc,
-            templateId: acc.template_id || null,
-            _dbAccountId: acc.id || null,
-            _dbConfigId: cfgRow?.id || null,
-            _dbStatus: accStatus,
-            _recordPanelIdentity: acc.panel_identity || cfgRow?.panel_identity || null,
-            _recordServerId: acc.server_id || cfgRow?.server_id || null,
-            _persistedInboundId: inboundId,
-            _persistedHasUserId: Boolean(docUserId) && !conflictingOwnershipUuids.has(normUuid),
-            _hasConflictingInboundId: hasConflictIb,
-            _hasConflictingOwnership: conflictingOwnershipUuids.has(normUuid),
-            _legacySource: 'vpn_accounts' as const,
-            _storedUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
-            _storedDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
-            _storedUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
-            _hasExplicitStoredCounters: Boolean(
-              (acc.up_bytes !== null && acc.up_bytes !== undefined) ||
-                (acc.down_bytes !== null && acc.down_bytes !== undefined) ||
-                (acc.used_bytes !== null && acc.used_bytes !== undefined)
-            ),
-            _initialStoredUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
-            _initialStoredDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
-            _initialStoredUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
-            _initialLastResetAtMs:
-              parseTimestampToMsSafe(acc.last_traffic_reset_at || acc.traffic_reset_at) || 0,
-            _createdAt: acc.created_at || cfgRow?.created_at || null,
-            _ownerUid: docUserId || userUid || null,
-            _ownerEmail: docEmail || userEmail || null,
-          });
-        }
+      configs.push({
+        orderId: acc.order_id || acc.id,
+        packageName: acc.remark || 'FIREVPN Package',
+        configUrl: acc.vless_url,
+        uuid: configUuid,
+        expiryDate: acc.expiry_date || (acc.expiry_time ? new Date(acc.expiry_time).toISOString() : ''),
+        inboundId,
+        trafficLimit: isTrialAcc ? '1GB' : (acc.total_bytes > 0 ? `${acc.total_bytes / (1024 * 1024 * 1024)}GB` : 'Unlimited'),
+        serverNode: acc.server_name || 'Singapore',
+        _rawLimit: isTrialAcc ? 1 * 1024 * 1024 * 1024 : (acc.total_bytes || 0),
+        isTrial: isTrialAcc,
+        templateId: acc.template_id || null,
+        _dbAccountId: acc.id || null,
+        _dbConfigId: cfgRow?.id || null,
+        _dbStatus: accStatus,
+        _recordPanelIdentity: acc.panel_identity || cfgRow?.panel_identity || null,
+        _recordServerId: acc.server_id || cfgRow?.server_id || null,
+        _persistedInboundId: inboundId,
+        _persistedHasUserId: Boolean(docUserId) && !conflictingOwnershipUuids.has(normUuid),
+        _hasConflictingInboundId: hasConflictIb,
+        _hasConflictingOwnership: conflictingOwnershipUuids.has(normUuid),
+        _legacySource: 'vpn_accounts' as const,
+        _storedUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
+        _storedDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
+        _storedUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
+        _hasExplicitStoredCounters: Boolean(
+          (acc.up_bytes !== null && acc.up_bytes !== undefined) ||
+            (acc.down_bytes !== null && acc.down_bytes !== undefined) ||
+            (acc.used_bytes !== null && acc.used_bytes !== undefined)
+        ),
+        _initialStoredUpBytes: Math.max(0, Number(acc.up_bytes ?? 0) || 0),
+        _initialStoredDownBytes: Math.max(0, Number(acc.down_bytes ?? 0) || 0),
+        _initialStoredUsedBytes: Math.max(0, Number(acc.used_bytes ?? 0) || 0),
+        _initialLastResetAtMs:
+          parseTimestampToMsSafe(acc.last_traffic_reset_at || acc.traffic_reset_at) || 0,
+        _createdAt: acc.created_at || cfgRow?.created_at || null,
+        _ownerUid: docUserId || userUid || null,
+        _ownerEmail: docEmail || userEmail || null,
       });
     }
-  } catch (err: any) {
-    throw createCustomerQueryFailureError('vpn_accounts_query', err);
-  }
+  });
 
   // 2. Match approved, provisionally active, or expired-but-non-deleted orders for this authenticated user
   const matchedDocs = allOrders.filter(doc => {
@@ -1951,6 +2097,362 @@ export const getMyConfigs = async (
     }
   });
 
+  // Collect rejected/revoked order candidates completely separate from active VPN, provisioning,
+  // traffic, renewal, and credential-access pipelines. Resolve UUID, ownership, order association,
+  // inbound, and panel identity strictly from authoritative linked records; any missing, malformed,
+  // or conflicting identity fails safe and preserves the redacted rejected card.
+  interface RejectedOrderCandidate {
+    ord: any;
+    primaryGrant?: any;
+    ordRowId: string;
+    ordPublicId: string;
+    resolvedUuid: string;
+    expectedInboundId: number | null;
+    recordPanelIdentity: string;
+    hasConflictingInboundId: boolean;
+    hasMalformedInboundId: boolean;
+    hasIdentityOrConflictFailure: boolean;
+    hasValidDurableDeletionTombstone: boolean;
+  }
+
+  const rejectedCandidates: RejectedOrderCandidate[] = [];
+  const seenRejectedCandidateKeys = new Set<string>();
+
+  allOrders.forEach((ord) => {
+    const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || '').trim();
+    const docEmail = String(ord.email || ord.customerEmail || ord.userEmail || '').toLowerCase().trim();
+    const matchesUser = userUid
+      ? (docUid === userUid || (!docUid && userEmail && docEmail === userEmail))
+      : (userEmail && docEmail === userEmail);
+    if (!matchesUser) return;
+
+    const ordRowId = String(ord.id || '').trim();
+    const ordPublicId = String(ord.order_id || '').trim();
+    const primaryGrant = (ordRowId ? grantByOrderId.get(ordRowId) : undefined) ||
+      (ordPublicId ? grantByOrderId.get(ordPublicId) : undefined);
+
+    if (!isOrderRejectedOrRevoked(ord, primaryGrant?.status)) return;
+
+    const hadProvisionedVpn = Boolean(
+      ord.client_uuid ||
+      ord.vless_url ||
+      ord.vpn_credentials?.configLink ||
+      ord.vpn_credentials?.password ||
+      primaryGrant?.client_uuid ||
+      (ordRowId && vpnConfigOrderIds.has(ordRowId)) ||
+      (ordPublicId && vpnConfigOrderIds.has(ordPublicId)) ||
+      (ordRowId && (vpnAccountsByOrderId.get(ordRowId)?.length || 0) > 0) ||
+      (ordPublicId && (vpnAccountsByOrderId.get(ordPublicId)?.length || 0) > 0)
+    );
+    if (!hadProvisionedVpn) return;
+
+    const dedupeKey = ordRowId || ordPublicId;
+    if (!dedupeKey || seenRejectedCandidateKeys.has(dedupeKey)) return;
+    seenRejectedCandidateKeys.add(dedupeKey);
+
+    const allowedOrderKeys = new Set<string>([ordRowId, ordPublicId].filter(Boolean));
+    const linkedNewOrderGrantsMap = new Map<string, any>();
+    const addLinkedGrant = (g: any) => {
+      if (!g || typeof g !== 'object') return;
+      const gType = String(g.grant_type || 'new_order').toLowerCase().trim();
+      if (gType !== 'new_order') return;
+      const k = String(g.id || `${g.order_id || ''}:${g.client_uuid || ''}:${g.status || ''}`);
+      linkedNewOrderGrantsMap.set(k, g);
+    };
+    if (primaryGrant) addLinkedGrant(primaryGrant);
+    if (ordRowId) (grantsByOrderIdList.get(ordRowId) || []).forEach(addLinkedGrant);
+    if (ordPublicId) (grantsByOrderIdList.get(ordPublicId) || []).forEach(addLinkedGrant);
+
+    const linkedAccountsMap = new Map<string, any>();
+    const addLinkedAccount = (a: any) => {
+      if (!a || typeof a !== 'object') return;
+      const k = String(a.id || `${a.order_id || ''}:${a.uuid || ''}`);
+      linkedAccountsMap.set(k, a);
+    };
+    if (ordRowId) (vpnAccountsByOrderId.get(ordRowId) || []).forEach(addLinkedAccount);
+    if (ordPublicId) (vpnAccountsByOrderId.get(ordPublicId) || []).forEach(addLinkedAccount);
+
+    const linkedConfigsMap = new Map<string, any>();
+    const addLinkedConfig = (c: any) => {
+      if (!c || typeof c !== 'object') return;
+      const k = String(c.id || `${c.order_id || ''}:${c.uuid || ''}`);
+      linkedConfigsMap.set(k, c);
+    };
+    if (ordRowId) (vpnConfigsByOrderId.get(ordRowId) || []).forEach(addLinkedConfig);
+    if (ordPublicId) (vpnConfigsByOrderId.get(ordPublicId) || []).forEach(addLinkedConfig);
+
+    let hasMalformedIdentity = false;
+    const candidateUuids = new Set<string>();
+    const inspectRawUuid = (rawVal: any) => {
+      if (rawVal === undefined || rawVal === null) return;
+      const trimmed = String(rawVal).trim();
+      if (!trimmed) return;
+      const norm = trimmed.toLowerCase();
+      if (!isWellFormedRejectedCandidateUuid(norm)) {
+        hasMalformedIdentity = true;
+        return;
+      }
+      candidateUuids.add(norm);
+    };
+
+    inspectRawUuid(ord.client_uuid);
+    inspectRawUuid(ord.vpn_credentials?.password);
+    inspectRawUuid(ord.uuid);
+    inspectRawUuid(extractUuidFromVlessUri(ord.vless_url));
+    inspectRawUuid(extractUuidFromVlessUri(ord.vpn_credentials?.configLink));
+    inspectRawUuid(extractUuidFromVlessUri(ord.configUrl));
+
+    linkedNewOrderGrantsMap.forEach((g) => inspectRawUuid(g.client_uuid));
+    linkedAccountsMap.forEach((a) => {
+      inspectRawUuid(a.uuid);
+      inspectRawUuid(extractUuidFromVlessUri(a.vless_url));
+    });
+    linkedConfigsMap.forEach((c) => {
+      inspectRawUuid(c.uuid);
+      inspectRawUuid(extractUuidFromVlessUri(c.vless_url || c.config_url));
+    });
+
+    const initialUuid = !hasMalformedIdentity && candidateUuids.size === 1 ? Array.from(candidateUuids)[0] : '';
+    if (initialUuid) {
+      (vpnAccountsByUuidList.get(initialUuid) || []).forEach(addLinkedAccount);
+      (vpnConfigsByUuidList.get(initialUuid) || []).forEach(addLinkedConfig);
+      (grantsByUuid.get(initialUuid) || []).forEach(addLinkedGrant);
+
+      // Re-inspect UUIDs on any newly pulled UUID-linked records for consistency
+      linkedNewOrderGrantsMap.forEach((g) => inspectRawUuid(g.client_uuid));
+      linkedAccountsMap.forEach((a) => {
+        inspectRawUuid(a.uuid);
+        inspectRawUuid(extractUuidFromVlessUri(a.vless_url));
+      });
+      linkedConfigsMap.forEach((c) => {
+        inspectRawUuid(c.uuid);
+        inspectRawUuid(extractUuidFromVlessUri(c.vless_url || c.config_url));
+      });
+    }
+
+    const hasMissingUuid = candidateUuids.size === 0;
+    const hasConflictingUuid = candidateUuids.size > 1;
+    const resolvedUuid =
+      !hasMalformedIdentity && !hasMissingUuid && !hasConflictingUuid
+        ? Array.from(candidateUuids)[0]
+        : '';
+
+    const allLinkedGrants = Array.from(linkedNewOrderGrantsMap.values());
+    const allLinkedAccounts = Array.from(linkedAccountsMap.values());
+    const allLinkedConfigs = Array.from(linkedConfigsMap.values());
+
+    // Authoritative ownership check across all linked records
+    const ownerUids = new Set<string>();
+    const addOwnerUids = (vals: Array<any>) => {
+      for (const v of vals) {
+        const s = String(v || '').trim();
+        if (s) ownerUids.add(s);
+      }
+    };
+    addOwnerUids([ord.customer_id, ord.customerUid, ord.customerId, ord.uid, ord.userId]);
+    allLinkedGrants.forEach((g) => addOwnerUids([g.user_id, g.customer_id]));
+    allLinkedAccounts.forEach((a) => addOwnerUids([a.user_id]));
+    allLinkedConfigs.forEach((c) => addOwnerUids([c.user_id, c.customer_uid]));
+
+    let hasOwnershipConflict = Boolean(
+      ownerUids.size > 1 ||
+      (userUid && Array.from(ownerUids).some((u) => u !== userUid)) ||
+      (resolvedUuid && conflictingOwnershipUuids.has(resolvedUuid)) ||
+      (ordRowId && conflictingOwnershipOrderIds.has(ordRowId)) ||
+      (ordPublicId && conflictingOwnershipOrderIds.has(ordPublicId))
+    );
+    if (!hasOwnershipConflict && ownerUids.size === 0 && userEmail) {
+      const linkedEmails = new Set<string>();
+      const addEmail = (v: any) => {
+        const e = String(v || '').trim().toLowerCase();
+        if (e) linkedEmails.add(e);
+      };
+      addEmail(docEmail);
+      allLinkedAccounts.forEach((a) => addEmail(a.email));
+      if (linkedEmails.size > 1 || (linkedEmails.size === 1 && !linkedEmails.has(userEmail))) {
+        hasOwnershipConflict = true;
+      }
+    }
+
+    // Authoritative order association check across linked records
+    let hasOrderAssociationConflict = false;
+    for (const a of allLinkedAccounts) {
+      const aOrd = String(a.order_id || '').trim();
+      if (aOrd && !allowedOrderKeys.has(aOrd)) {
+        hasOrderAssociationConflict = true;
+      }
+    }
+    for (const c of allLinkedConfigs) {
+      const cOrd = String(c.order_id || '').trim();
+      if (cOrd && !allowedOrderKeys.has(cOrd)) {
+        hasOrderAssociationConflict = true;
+      }
+    }
+    for (const g of allLinkedGrants) {
+      const gOrd = String(g.order_id || '').trim();
+      if (gOrd && !allowedOrderKeys.has(gOrd)) {
+        hasOrderAssociationConflict = true;
+      }
+    }
+    if (resolvedUuid) {
+      const sameUuidOrders = ordersByUuidMap.get(resolvedUuid) || [];
+      for (const otherOrd of sameUuidOrders) {
+        if (otherOrd === ord) continue;
+        const otherRowId = String(otherOrd.id || '').trim();
+        const otherPubId = String(otherOrd.order_id || '').trim();
+        if (
+          (otherRowId && allowedOrderKeys.has(otherRowId)) ||
+          (otherPubId && allowedOrderKeys.has(otherPubId))
+        ) {
+          continue;
+        }
+        const otherPm = parsePaymentMethodJsonSafe(otherOrd.payment_method);
+        const isOtherRenewal = Boolean(otherPm.is_renewal || otherPm.isRenewal || otherPm.extend_uuid);
+        if (!isOtherRenewal && !isOrderRejectedOrRevoked(otherOrd)) {
+          hasOrderAssociationConflict = true;
+        }
+      }
+    }
+
+    // Authoritative panel identity check across all linked records (never silently pick one when conflicting)
+    const panelIdentities = new Set<string>();
+    const addPanelId = (v: any) => {
+      const s = String(v || '').trim();
+      if (s) panelIdentities.add(s);
+    };
+    addPanelId(ord.panel_identity);
+    allLinkedGrants.forEach((g) => addPanelId(g.panel_identity));
+    allLinkedAccounts.forEach((a) => addPanelId(a.panel_identity));
+    allLinkedConfigs.forEach((c) => addPanelId(c.panel_identity));
+    if (resolvedUuid) addPanelId(recordedPanelByUuid.get(resolvedUuid));
+
+    const hasRecordPanelIdentityConflict = panelIdentities.size > 1;
+    const recordPanelIdentity =
+      !hasRecordPanelIdentityConflict && panelIdentities.size === 1
+        ? Array.from(panelIdentities)[0]
+        : '';
+
+    // Authoritative inbound ID check across all linked records
+    const inboundIds = new Set<number>();
+    let hasMalformedInboundId = false;
+    const addInboundId = (rawVal: any) => {
+      if (rawVal === undefined || rawVal === null || rawVal === '' || rawVal === 0 || rawVal === '0') {
+        return;
+      }
+      const num = Number(rawVal);
+      if (!Number.isInteger(num) || num <= 0) {
+        hasMalformedInboundId = true;
+        return;
+      }
+      inboundIds.add(num);
+    };
+    addInboundId(ord.inbound_id);
+    allLinkedGrants.forEach((g) => addInboundId(g.inbound_id));
+    allLinkedAccounts.forEach((a) => addInboundId(a.inbound_id));
+    allLinkedConfigs.forEach((c) => addInboundId(c.inbound_id));
+
+    const hasConflictingInboundId = Boolean(
+      inboundIds.size > 1 || (resolvedUuid && conflictingInboundUuids.has(resolvedUuid))
+    );
+    const expectedInboundId =
+      !hasConflictingInboundId && !hasMalformedInboundId && inboundIds.size === 1
+        ? Array.from(inboundIds)[0]
+        : null;
+
+    const rowBelongsToOwner = (rowUids: Array<any>, rowEmail?: any): boolean => {
+      const nonEmpty = rowUids.map((u) => String(u || '').trim()).filter(Boolean);
+      if (userUid) {
+        if (nonEmpty.length > 0) {
+          return nonEmpty.every((u) => u === userUid);
+        }
+        const e = String(rowEmail || '').trim().toLowerCase();
+        return Boolean(userEmail && e && e === userEmail);
+      }
+      const e = String(rowEmail || '').trim().toLowerCase();
+      return Boolean(userEmail && e && e === userEmail);
+    };
+
+    const hasDurableDeletedAccountRow = allLinkedAccounts.some((a) => {
+      const st = String(a.status || '').toLowerCase().trim();
+      const isDel = st === 'deleted' || Boolean(a.deleted_from_panel_at);
+      return isDel && rowBelongsToOwner([a.user_id], a.email);
+    });
+    const hasDurableDeletedConfigRow = allLinkedConfigs.some((c) => {
+      const st = String(c.status || '').toLowerCase().trim();
+      const isDel = st === 'deleted' || Boolean(c.deleted_from_panel_at);
+      return isDel && rowBelongsToOwner([c.customer_uid, c.user_id]);
+    });
+    const hasNonDeletedLinkedAccountRow = allLinkedAccounts.some((a) => {
+      const st = String(a.status || '').toLowerCase().trim();
+      return !(st === 'deleted' || Boolean(a.deleted_from_panel_at));
+    });
+    const hasNonDeletedLinkedConfigRow = allLinkedConfigs.some((c) => {
+      const st = String(c.status || '').toLowerCase().trim();
+      return !(st === 'deleted' || Boolean(c.deleted_from_panel_at));
+    });
+    const hasMixedDeletionStateConflict = Boolean(
+      (resolvedUuid && mixedDeletionStateUuids.has(resolvedUuid)) ||
+      ((hasDurableDeletedAccountRow || hasDurableDeletedConfigRow) &&
+        (hasNonDeletedLinkedAccountRow || hasNonDeletedLinkedConfigRow))
+    );
+
+    const hasIdentityOrConflictFailure = Boolean(
+      hasMissingUuid ||
+      hasMalformedIdentity ||
+      hasConflictingUuid ||
+      hasOwnershipConflict ||
+      hasOrderAssociationConflict ||
+      hasRecordPanelIdentityConflict ||
+      hasMixedDeletionStateConflict
+    );
+
+    if (hasMixedDeletionStateConflict && resolvedUuid) {
+      confirmedDeletedUuids.delete(resolvedUuid);
+      ownerVerifiedDeletedUuids.delete(resolvedUuid);
+    }
+
+    const hasValidDurableDeletionTombstone = Boolean(
+      !hasIdentityOrConflictFailure &&
+      !hasMixedDeletionStateConflict &&
+      !hasNonDeletedLinkedAccountRow &&
+      !hasNonDeletedLinkedConfigRow &&
+      resolvedUuid &&
+      (hasDurableDeletedAccountRow || hasDurableDeletedConfigRow) &&
+      ownerVerifiedDeletedUuids.has(resolvedUuid)
+    );
+
+    if (hasValidDurableDeletionTombstone) {
+      confirmedDeletedUuids.add(resolvedUuid);
+      if (ordRowId && !nonDeletedActiveOrderIds.has(ordRowId)) {
+        confirmedDeletedOrderIds.add(ordRowId);
+      }
+      if (ordPublicId && !nonDeletedActiveOrderIds.has(ordPublicId)) {
+        confirmedDeletedOrderIds.add(ordPublicId);
+      }
+      const syntheticId = `rejected-${ordRowId || ordPublicId}`;
+      if (
+        (!ordRowId || !nonDeletedActiveOrderIds.has(ordRowId)) &&
+        (!ordPublicId || !nonDeletedActiveOrderIds.has(ordPublicId))
+      ) {
+        confirmedDeletedOrderIds.add(syntheticId);
+      }
+    }
+
+    rejectedCandidates.push({
+      ord,
+      primaryGrant,
+      ordRowId,
+      ordPublicId,
+      resolvedUuid,
+      expectedInboundId,
+      recordPanelIdentity,
+      hasConflictingInboundId,
+      hasMalformedInboundId,
+      hasIdentityOrConflictFailure,
+      hasValidDurableDeletionTombstone,
+    });
+  });
+
   confirmedDeletedUuids.forEach((delUuid) => {
     purgeClientTrafficCacheByUuid(delUuid);
   });
@@ -1971,6 +2473,13 @@ export const getMyConfigs = async (
         confirmedDeletedUuids.add(normUuid);
         blockedNonActiveUuids.add(normUuid);
         purgeClientTrafficCacheByUuid(normUuid);
+      }
+    }
+  });
+  rejectedCandidates.forEach((rc) => {
+    if (rc.resolvedUuid && !rc.hasIdentityOrConflictFailure && !rc.hasValidDurableDeletionTombstone) {
+      if (!initialMutationStateByUuid.has(rc.resolvedUuid)) {
+        initialMutationStateByUuid.set(rc.resolvedUuid, getClientTrafficMutationState(rc.resolvedUuid));
       }
     }
   });
@@ -2380,13 +2889,24 @@ export const getMyConfigs = async (
     });
   });
 
+  // Also include non-deleted, non-conflicting rejected candidates in the single existing read-only
+  // authoritative panel-wide verification trigger (including rejected-only customer accounts) so moved
+  // rejected clients are discovered across all inbounds and deleted rejected clients are verified cleanly.
+  const hasUnmatchedRejectedConfigForPanelWideCheck = rejectedCandidates.some((rc) => {
+    if (rc.hasValidDurableDeletionTombstone || rc.hasIdentityOrConflictFailure || !rc.resolvedUuid) {
+      return false;
+    }
+    if (duplicateLiveUuids.has(rc.resolvedUuid)) return false;
+    return !liveClientByUuid.has(rc.resolvedUuid);
+  });
+
   const canRunPanelWideVerification =
     Boolean(options?.fetchUncachedLiveInboundsListFn) ||
     Boolean(options?.getInboundsFn) ||
     (!options?.getCachedInboundsFn && !options?.getLiveInboundFn);
 
   if (
-    hasUnmatchedConfigForPanelWideCheck &&
+    (hasUnmatchedConfigForPanelWideCheck || hasUnmatchedRejectedConfigForPanelWideCheck) &&
     canRunPanelWideVerification &&
     !liveFullListFetched &&
     !coldStartTimedOut &&
@@ -3393,43 +3913,128 @@ export const getMyConfigs = async (
   // 3. Append strictly owner-scoped, redacted display-only cards for rejected/revoked orders
   // that previously had a provisioned VPN client. These never expose usable credentials and
   // always remain Disabled even if a 3X-UI client is manually re-enabled.
-  const seenRejectedOrderKeys = new Set<string>();
+  // Exclude a rejected configuration ONLY when:
+  //   (a) A valid durable DB deletion tombstone is confirmed for the correct owner & client; OR
+  //   (b) A fresh complete authoritative panel-wide snapshot confirms absence with verified
+  //       matching panel provenance and all V5.4.3 safety gates satisfied (reversible display filter,
+  //       zero DB mutations, never recorded as a permanent deletion tombstone).
   const rejectedConfigs: any[] = [];
-  allOrders.forEach(ord => {
-    const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || '').trim();
-    const docEmail = String(ord.email || ord.customerEmail || ord.userEmail || '').toLowerCase().trim();
-    const matchesUser = userUid
-      ? (docUid === userUid || (!docUid && userEmail && docEmail === userEmail))
-      : (userEmail && docEmail === userEmail);
-    if (!matchesUser) return;
+  rejectedCandidates.forEach((rc) => {
+    // (a) Valid durable deletion tombstone -> permanently excluded from all customer VPN lists
+    if (rc.hasValidDurableDeletionTombstone) {
+      return;
+    }
 
-    const ordRowId = String(ord.id || '').trim();
-    const ordPublicId = String(ord.order_id || '').trim();
-    const grant = ordRowId ? grantByOrderId.get(ordRowId) : undefined;
+    // Missing, malformed, or conflicting identity -> fail safe and preserve the redacted rejected card
+    if (rc.hasIdentityOrConflictFailure || !rc.resolvedUuid) {
+      rejectedConfigs.push(
+        buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+          panelStatusVerified: false,
+          panelWideAbsentVerified: false,
+          panelAbsenceClassification: null,
+          panelProvenanceVerified: false,
+        })
+      );
+      return;
+    }
 
-    if (!isOrderRejectedOrRevoked(ord, grant?.status)) return;
-
-    const hadProvisionedVpn = Boolean(
-      ord.client_uuid ||
-      ord.vless_url ||
-      ord.vpn_credentials?.configLink ||
-      ord.vpn_credentials?.password ||
-      grant?.client_uuid ||
-      (ordRowId && vpnConfigOrderIds.has(ordRowId)) ||
-      (ordPublicId && vpnConfigOrderIds.has(ordPublicId))
+    const hasRuntimePanelIdentityConflict = Boolean(
+      rc.recordPanelIdentity &&
+      resolvedPanelIdentity &&
+      rc.recordPanelIdentity !== resolvedPanelIdentity
     );
-    if (!hadProvisionedVpn) return;
+    const panelProvenanceVerified = Boolean(
+      !hasRuntimePanelIdentityConflict &&
+      rc.recordPanelIdentity &&
+      resolvedPanelIdentity &&
+      rc.recordPanelIdentity === resolvedPanelIdentity
+    );
 
-    const dedupeKey = ordRowId || ordPublicId;
-    if (!dedupeKey || seenRejectedOrderKeys.has(dedupeKey)) return;
-    seenRejectedOrderKeys.add(dedupeKey);
+    const liveHit = !duplicateLiveUuids.has(rc.resolvedUuid)
+      ? liveClientByUuid.get(rc.resolvedUuid)
+      : undefined;
 
-    rejectedConfigs.push(buildRejectedVpnDisplayConfig(ord, grant));
+    // Client still exists anywhere in 3X-UI (original or moved inbound, enabled or disabled)
+    // -> always remain visible as Payment Rejected (never Active)
+    if (liveHit && !hasRuntimePanelIdentityConflict) {
+      rejectedConfigs.push(
+        buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+          panelStatusVerified: true,
+          panelWideAbsentVerified: false,
+          panelAbsenceClassification: null,
+          panelProvenanceVerified,
+        })
+      );
+      return;
+    }
+
+    const currentMutationState = getClientTrafficMutationState(rc.resolvedUuid);
+    const initialMutationState = initialMutationStateByUuid.get(rc.resolvedUuid);
+    const rejectedMutationStateEvictedMidFlight = Boolean(
+      !currentMutationState.present &&
+      (initialMutationState?.present ||
+        afterTrafficEpochSnap.maxEvictedEpoch > initialTrafficEpochSnap.currentEpoch ||
+        afterTrafficEpochSnap.maxEvictedEpoch > initialTrafficEpochSnap.maxEvictedEpoch)
+    );
+    const rejectedMutationOccurredMidFlight =
+      currentMutationState.seq !== (initialMutationState?.seq ?? 0) ||
+      rejectedMutationStateEvictedMidFlight;
+
+    const expectedInboundVerifiedInPanelWideSnapshot = Boolean(
+      !rc.hasConflictingInboundId &&
+      !rc.hasMalformedInboundId &&
+      (rc.expectedInboundId !== null && rc.expectedInboundId > 0
+        ? panelWideInboundIds.has(rc.expectedInboundId) &&
+          !failedLiveInboundFetchIds.has(rc.expectedInboundId)
+        : failedLiveInboundFetchIds.size === 0)
+    );
+
+    const panelWideAbsentCleanlyConfirmed = Boolean(
+      !liveHit &&
+      panelWideSnapshotCompleteAndClean &&
+      expectedInboundVerifiedInPanelWideSnapshot &&
+      !hasRuntimePanelIdentityConflict &&
+      !duplicateLiveUuids.has(rc.resolvedUuid) &&
+      !rejectedMutationStateEvictedMidFlight &&
+      !rejectedMutationOccurredMidFlight
+    );
+
+    // (b) Clean authoritative panel-wide absence WITH verified matching panel provenance
+    // -> reversible display filtering only (never marked as permanent deletion tombstone)
+    if (panelWideAbsentCleanlyConfirmed && panelProvenanceVerified) {
+      return;
+    }
+
+    // Legacy rejected record without verified panel_identity when cleanly absent from current panel:
+    // keep visible inside Rejected Configurations with explicit unverified-provenance classification
+    if (panelWideAbsentCleanlyConfirmed && !panelProvenanceVerified) {
+      rejectedConfigs.push(
+        buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+          panelStatusVerified: false,
+          panelWideAbsentVerified: false,
+          panelAbsenceClassification: 'absent_from_current_panel_unverified_provenance',
+          panelProvenanceVerified: false,
+        })
+      );
+      return;
+    }
+
+    // Network/auth failure, timeout, partial/malformed response, global duplicate UUID, removed inbound,
+    // panel identity conflict, or mid-flight mutation -> fail safe and preserve the redacted rejected card
+    rejectedConfigs.push(
+      buildRejectedVpnDisplayConfig(rc.ord, rc.primaryGrant, {
+        panelStatusVerified: false,
+        panelWideAbsentVerified: false,
+        panelAbsenceClassification: null,
+        panelProvenanceVerified,
+      })
+    );
   });
 
   return {
     configs: [...finalConfigs, ...rejectedConfigs],
     deletedUuids: Array.from(confirmedDeletedUuids),
+    deletedOrderIds: Array.from(confirmedDeletedOrderIds),
     legacyReconciliationRecords,
     dbTime,
   };

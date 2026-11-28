@@ -24,10 +24,10 @@ export const getMyConfigs = async (req: AuthRequest, res: Response): Promise<voi
       return;
     }
 
-    const { configs, deletedUuids, dbTime } = await vpnService.getMyConfigs(uid, email, token);
+    const { configs, deletedUuids, deletedOrderIds, dbTime } = await vpnService.getMyConfigs(uid, email, token);
     const totalTime = Date.now() - reqStart;
     console.log(`[API Performance] [GET /api/vpn/my-configs] Request finished | Total Execution: ${totalTime}ms | Database Time: ${dbTime}ms | 3X-UI Time: 0ms`);
-    res.json({ success: true, configs, deletedUuids });
+    res.json({ success: true, configs, deletedUuids, deletedOrderIds });
   } catch (error: any) {
     const totalTime = Date.now() - reqStart;
     console.error(`[API Performance] [GET /api/vpn/my-configs] Request failed after ${totalTime}ms:`, error);
