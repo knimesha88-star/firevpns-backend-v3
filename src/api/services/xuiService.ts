@@ -1,5 +1,5 @@
 import axios, { AxiosInstance, AxiosError } from 'axios';
-import { supabase, supabaseAdmin, getSupabaseClient } from '../../lib/supabase.js';
+import { supabase, supabaseAdmin, getSupabaseClient, isServiceRoleClientAvailable } from '../../lib/supabase.js';
 import { sendOrderApprovedNotification } from './telegramService.js';
 import { createCustomerNotification, runScheduledExpiryEmailCheck } from './notificationService.js';
 import { sendPaymentApprovedEmail, sendOrderCompletedEmail, sendTrialApprovedEmail, sendVpnExpiredEmail } from './emailService.js';
@@ -464,6 +464,14 @@ export const validateXuiPanelUrl = (urlStr: string): string => {
     throw new Error('3X-UI Panel URL must use http:// or https://.');
   }
 
+  if (parsed.username || parsed.password) {
+    throw new Error('3X-UI Panel URL cannot contain embedded credentials.');
+  }
+
+  if (parsed.search || parsed.hash) {
+    throw new Error('3X-UI Panel URL cannot contain query parameters or fragments.');
+  }
+
   const host = parsed.hostname.toLowerCase();
   const isMetadataOrLoopback =
     host === 'localhost' ||
@@ -508,55 +516,177 @@ export const computePanelIdentity = (panelUrl: string): string => {
   return `panel:${hash}`;
 };
 
+export const canonicalizeXuiPanelUrl = (urlStr: string): string => {
+  const trimmed = String(urlStr || '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+  const protocol = parsed.protocol.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const port = parsed.port || (protocol === 'https:' ? '443' : '80');
+  let basePath = parsed.pathname.replace(/\/+$/, '');
+  if (basePath.endsWith('/panel')) {
+    basePath = basePath.slice(0, -6);
+  }
+  return `${protocol}//${hostname}:${port}${basePath}`;
+};
+
+export const isSameTrustedPanelDestination = (
+  candidateUrl: string,
+  trustedUrl: string
+): boolean => {
+  const canonCandidate = canonicalizeXuiPanelUrl(candidateUrl);
+  const canonTrusted = canonicalizeXuiPanelUrl(trustedUrl);
+  if (!canonCandidate || !canonTrusted) return false;
+  const idCandidate = computePanelIdentity(candidateUrl);
+  const idTrusted = computePanelIdentity(trustedUrl);
+  return Boolean(
+    idCandidate &&
+      idTrusted &&
+      canonCandidate === canonTrusted &&
+      idCandidate === idTrusted
+  );
+};
+
+export const sanitizeUrlForLog = (rawUrl: unknown): string => {
+  const str = String(rawUrl || '').trim();
+  if (!str) return '[empty-url]';
+  if (str.startsWith('/')) {
+    return str.split('?')[0].split('#')[0] || '/';
+  }
+  try {
+    const parsed = new URL(str);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return str
+      .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/g, '$1[REDACTED]@')
+      .split('?')[0]
+      .split('#')[0];
+  }
+};
+
+export const sanitizeLogMessage = (input: unknown, extraSecrets: string[] = []): string => {
+  let text = String(input ?? '').trim();
+  if (!text) return 'Unknown error';
+  for (const secret of extraSecrets) {
+    const s = String(secret || '').trim();
+    if (s && s.length >= 3) {
+      text = text.split(s).join('[REDACTED]');
+    }
+  }
+  text = text
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/g, '$1[REDACTED]@')
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/((?:set-)?cookie|authorization|x-csrf-token)\s*[:=]\s*[^;\r\n]+/gi, '$1=[REDACTED]')
+    .replace(/((?:password|passwd|apitoken|api_token|secret|token)\s*[:=]\s*)([^\s&;,]+)/gi, '$1[REDACTED]');
+  return text.slice(0, 500);
+};
+
+/**
+ * Resolves 3X-UI config keeping credential and destination provenance strictly bound:
+ * - If DB `panelUrl` exists, uses ONLY credentials from that DB record (never env secrets).
+ * - If DB has stored credentials WITHOUT DB `panelUrl`, fails closed (never pairs DB secret with env panelUrl).
+ * - Falls back to env vars ONLY when neither DB `panelUrl` nor DB secrets are set.
+ */
+export const resolveBoundXuiConfigFromSettingsData = (
+  data: Record<string, any>
+): { ok: true; config: XuiConfig } | { ok: false; error: string } => {
+  const dbPanelUrl = String(data?.panelUrl || '').trim();
+  const dbUsername = String(data?.username || '').trim();
+  const dbSecret = String(data?.password || data?.apiToken || '').trim();
+  const dbApiToken = String(data?.apiToken || dbSecret).trim();
+
+  if (dbSecret && !dbPanelUrl) {
+    return {
+      ok: false,
+      error: '3X-UI stored credentials have no bound panel URL (missing destination provenance).',
+    };
+  }
+
+  if (dbPanelUrl) {
+    return {
+      ok: true,
+      config: {
+        panelUrl: dbPanelUrl,
+        username: dbUsername || 'admin',
+        password: dbSecret,
+        apiToken: dbApiToken,
+        panelName: String(data?.panelName || 'Primary Node'),
+      },
+    };
+  }
+
+  const envPanelUrl = String(process.env.XUI_PANEL_URL || '').trim();
+  const envUsername = String(process.env.XUI_USERNAME || 'admin').trim();
+  const envPassword = String(process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN || '').trim();
+  const envApiToken = String(process.env.XUI_API_TOKEN || envPassword).trim();
+
+  if (!envPanelUrl) {
+    return { ok: false, error: '3X-UI settings not configured' };
+  }
+
+  return {
+    ok: true,
+    config: {
+      panelUrl: envPanelUrl,
+      username: envUsername,
+      password: envPassword,
+      apiToken: envApiToken,
+      panelName: String(data?.panelName || 'Primary Node'),
+    },
+  };
+};
+
 export const getCurrentPanelIdentity = async (forceRefresh = false): Promise<string> => {
   const cfg = await getXuiConfig(forceRefresh);
   return computePanelIdentity(cfg.panelUrl);
 };
 
-export const getXuiConfig = async (forceRefresh = false): Promise<XuiConfig> => {
+export const getXuiConfig = async (
+  forceRefresh = false,
+  options?: { dbClient?: any }
+): Promise<XuiConfig> => {
   const now = Date.now();
-  if (!forceRefresh && cachedXuiConfig && cachedXuiConfig.expiresAt > now) {
+  const useCustomDb = Boolean(options?.dbClient);
+  if (!useCustomDb && !forceRefresh && cachedXuiConfig && cachedXuiConfig.expiresAt > now) {
     return cachedXuiConfig.config;
   }
 
-  if (!forceRefresh && xuiConfigInFlight && xuiConfigInFlight.generation === xuiConfigGeneration) {
+  if (!useCustomDb && !forceRefresh && xuiConfigInFlight && xuiConfigInFlight.generation === xuiConfigGeneration) {
     return xuiConfigInFlight.promise;
   }
 
   const capturedGeneration = xuiConfigGeneration;
   const fetchPromise = (async (): Promise<XuiConfig> => {
-    const db = supabaseAdmin || supabase;
-    const { data: doc } = await db.from('settings').select('*').eq('id', 'xui').maybeSingle();
-    const data = (doc && typeof doc.data === 'object' ? doc.data : {}) as Record<string, any>;
-
-    const panelUrl = String(data.panelUrl || process.env.XUI_PANEL_URL || '').trim();
-    const username = String(data.username || process.env.XUI_USERNAME || 'admin').trim();
-    const password = String(
-      data.password ||
-        data.apiToken ||
-        process.env.XUI_PASSWORD ||
-        process.env.XUI_API_TOKEN ||
-        ''
-    ).trim();
-    const apiToken = String(data.apiToken || process.env.XUI_API_TOKEN || password).trim();
-
-    if (!panelUrl) {
-      throw new Error('3X-UI settings not configured');
+    const db = options?.dbClient || supabaseAdmin;
+    if (!isServiceRoleClientAvailable(db)) {
+      throw new Error('3X-UI settings storage client is unavailable');
+    }
+    const { data: doc, error } = await db.from('settings').select('*').eq('id', 'xui').maybeSingle();
+    if (error) {
+      throw new Error('Failed to load 3X-UI settings from database');
+    }
+    const data = (doc && typeof doc.data === 'object' && doc.data !== null ? doc.data : {}) as Record<string, any>;
+    const resolved = resolveBoundXuiConfigFromSettingsData(data);
+    if (resolved.ok === false) {
+      throw new Error((resolved as { ok: false; error: string }).error);
     }
 
-    const config: XuiConfig = {
-      panelUrl,
-      username,
-      password,
-      apiToken,
-      panelName: String(data.panelName || 'Primary Node'),
-    };
-
-    if (capturedGeneration === xuiConfigGeneration) {
-      cachedXuiConfig = { config, expiresAt: Date.now() + XUI_CONFIG_TTL_MS };
+    if (!useCustomDb && capturedGeneration === xuiConfigGeneration) {
+      cachedXuiConfig = { config: resolved.config, expiresAt: Date.now() + XUI_CONFIG_TTL_MS };
     }
-    return config;
+    return resolved.config;
   })();
+
+  if (useCustomDb) {
+    return fetchPromise;
+  }
 
   xuiConfigInFlight = { generation: capturedGeneration, promise: fetchPromise };
   try {
@@ -568,7 +698,7 @@ export const getXuiConfig = async (forceRefresh = false): Promise<XuiConfig> => 
   }
 };
 
-export const getMaskedXuiSettings = async (): Promise<{
+export const getMaskedXuiSettings = async (options?: { dbClient?: any }): Promise<{
   panelUrl: string;
   username: string;
   panelName: string;
@@ -576,21 +706,37 @@ export const getMaskedXuiSettings = async (): Promise<{
   status: 'connected' | 'disconnected';
   lastSync: string | null;
 }> => {
-  const db = supabaseAdmin || supabase;
+  const db = options?.dbClient || supabaseAdmin;
+  if (!isServiceRoleClientAvailable(db)) {
+    return {
+      panelUrl: '',
+      username: '',
+      panelName: 'Primary Node',
+      hasPassword: false,
+      status: 'disconnected',
+      lastSync: null,
+    };
+  }
   const { data: doc } = await db.from('settings').select('*').eq('id', 'xui').maybeSingle();
-  const data = (doc && typeof doc.data === 'object' ? doc.data : {}) as Record<string, any>;
+  const data = (doc && typeof doc.data === 'object' && doc.data !== null ? doc.data : {}) as Record<string, any>;
+  const resolved = resolveBoundXuiConfigFromSettingsData(data);
 
-  const panelUrl = String(data.panelUrl || process.env.XUI_PANEL_URL || '').trim();
-  const username = String(data.username || process.env.XUI_USERNAME || '').trim();
-  const hasPassword = Boolean(
-    data.password || data.apiToken || process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN
-  );
+  if (!resolved.ok) {
+    return {
+      panelUrl: '',
+      username: String(data.username || '').trim(),
+      panelName: String(data.panelName || 'Primary Node'),
+      hasPassword: false,
+      status: 'disconnected',
+      lastSync: data.lastSync || null,
+    };
+  }
 
   return {
-    panelUrl,
-    username,
-    panelName: String(data.panelName || 'Primary Node'),
-    hasPassword,
+    panelUrl: resolved.config.panelUrl,
+    username: resolved.config.username || '',
+    panelName: resolved.config.panelName || 'Primary Node',
+    hasPassword: Boolean(resolved.config.password || resolved.config.apiToken),
     status: data.status === 'connected' ? 'connected' : 'disconnected',
     lastSync: data.lastSync || null,
   };
@@ -631,15 +777,20 @@ const getApiEndpointUrl = (panelUrl: string, endpoint: string) => {
   };
 };
 
-const logAxiosError = (error: any) => {
+const logAxiosError = (error: any, extraSecrets: string[] = []) => {
+  const rawUrl = error?.config?.url
+    ? (error.config.baseURL && !String(error.config.url).startsWith('http')
+        ? String(error.config.baseURL) + String(error.config.url)
+        : String(error.config.url))
+    : '';
   console.error("=== 3X-UI ERROR ===");
-  console.error(`Message: ${error.message}`);
-  console.error(`Code: ${error.code}`);
-  console.error(`Full request URL: ${error.config?.url ? (error.config.baseURL && !error.config.url.startsWith('http') ? error.config.baseURL + error.config.url : error.config.url) : 'N/A'}`);
-  console.error(`HTTP method: ${error.config?.method?.toUpperCase() || 'UNKNOWN'}`);
-  console.error(`Endpoint path: ${error.config?.url || 'N/A'}`);
-  if (error.response) {
-    console.error(`HTTP status: ${error.response?.status} ${error.response?.statusText || ''}`);
+  console.error(`Message: ${sanitizeLogMessage(error?.message, extraSecrets)}`);
+  console.error(`Code: ${sanitizeLogMessage(error?.code || 'UNKNOWN', extraSecrets)}`);
+  console.error(`Target URL: ${rawUrl ? sanitizeUrlForLog(rawUrl) : 'N/A'}`);
+  console.error(`HTTP method: ${String(error?.config?.method || 'UNKNOWN').toUpperCase()}`);
+  console.error(`Endpoint path: ${error?.config?.url ? sanitizeUrlForLog(error.config.url) : 'N/A'}`);
+  if (error?.response) {
+    console.error(`HTTP status: ${error.response?.status} ${sanitizeLogMessage(error.response?.statusText || '', extraSecrets)}`);
   } else {
     console.error("No HTTP response received from 3X-UI");
   }
@@ -661,6 +812,7 @@ const createAxiosInstance = (baseUrl: string, timeoutMs: number = 10000) => {
     baseURL: baseUrl,
     timeout: timeoutMs,
     httpsAgent: sharedHttpsAgent,
+    maxRedirects: 0,
     validateStatus: (status) => status < 500
   });
 };
@@ -800,12 +952,24 @@ export const getXuiAuthHeaders = async (
         };
         const res = authOptions?.loginPostFn
           ? await authOptions.loginPostFn(fullPath, body, reqHeaders, attemptTimeoutMs)
-          : await client!.post(fullPath, body, { headers: reqHeaders, timeout: attemptTimeoutMs });
+          : await client!.post(fullPath, body, { headers: reqHeaders, timeout: attemptTimeoutMs, maxRedirects: 0 });
+        const redirectLoc = String(res.headers?.['location'] || res.headers?.['Location'] || '').trim();
+        const isSafeSameOriginRedirect =
+          res.status < 300 ||
+          !redirectLoc ||
+          (redirectLoc.startsWith('/') && !redirectLoc.startsWith('//')) ||
+          isSameTrustedPanelDestination(redirectLoc, config.panelUrl);
+        if (res.status >= 300 && res.status < 400 && !isSafeSameOriginRedirect) {
+          const redirectErr: any = new Error('3X-UI login rejected unsafe cross-origin HTTP redirect.');
+          redirectErr.fatalRedirectError = true;
+          throw redirectErr;
+        }
         const setCookie = res.headers?.['set-cookie'];
         const loginPayloadOk = !res.data || res.data.success !== false;
         if (
           res.status >= 200 &&
           res.status < 400 &&
+          isSafeSameOriginRedirect &&
           loginPayloadOk &&
           setCookie &&
           Array.isArray(setCookie) &&
@@ -820,10 +984,13 @@ export const getXuiAuthHeaders = async (
               MAX_XUI_PANEL_CAPABILITY_ENTRIES
             );
           }
-          console.log(`[xuiService] Successfully authenticated via ${fullPath} session login`);
+          console.log(`[xuiService] Successfully authenticated via ${sanitizeUrlForLog(fullPath)} session login`);
           break;
         }
       } catch (loginErr: any) {
+        if (loginErr?.fatalRedirectError) {
+          throw loginErr;
+        }
         lastLoginErr = loginErr;
         // Continue to next login endpoint within remaining authDeadlineMs
       }
@@ -860,7 +1027,9 @@ export const getXuiAuthHeaders = async (
           ? await authOptions.csrfGetFn(csrfPath, headers, csrfTimeoutMs)
           : await client!.get(csrfPath, { headers, timeout: csrfTimeoutMs });
 
-        if (csrfRes.status === 404 || csrfRes.status === 405 || csrfRes.status === 501) {
+        if (csrfRes.status >= 300 && csrfRes.status < 400) {
+          // Reject redirects on CSRF endpoint without following or trusting redirected cookies
+        } else if (csrfRes.status === 404 || csrfRes.status === 405 || csrfRes.status === 501) {
           if (
             cookieHeader &&
             xuiAuthGenerationByScope.get(scopeKey) === capturedGeneration &&
@@ -1152,7 +1321,7 @@ export const requestApi = async <T>(
       data,
       headers: reqHeaders,
       timeout: reqTimeoutMs,
-      ...(method === 'POST' ? { maxRedirects: 0 } : {}),
+      maxRedirects: 0,
     });
   };
 
@@ -1255,14 +1424,24 @@ export const requestApi = async <T>(
 
     return response.data.obj;
   } catch (error: any) {
-    console.error(`[xuiService] [API TRANSPORT ERROR] Axios error on ${fullUrl}: ${error.message}`);
-    logAxiosError(error);
+    const secrets = [config.password || '', config.apiToken || ''];
+    console.error(`[xuiService] [API TRANSPORT ERROR] Axios error on ${sanitizeUrlForLog(fullUrl)}: ${sanitizeLogMessage(error?.message, secrets)}`);
+    logAxiosError(error, secrets);
     throw error;
   }
 };
 
-export const testApiConnection = async (config: XuiConfig): Promise<boolean> => {
-  const headers = await getXuiAuthHeaders(config);
+export const testApiConnection = async (
+  config: XuiConfig,
+  options?: {
+    authHeadersFn?: (cfg: XuiConfig, forceRefresh?: boolean) => Promise<Record<string, string>>;
+    httpRequestFn?: (req: { url: string; baseUrl: string; method: 'GET'; headers: Record<string, string>; maxRedirects: number }) => Promise<{ status: number; statusText?: string; data?: any }>;
+  }
+): Promise<boolean> => {
+  const secrets = [config.password || '', config.apiToken || ''];
+  const headers = options?.authHeadersFn
+    ? await options.authHeadersFn(config, false)
+    : await getXuiAuthHeaders(config);
 
   const endpoints = ['/panel/api/inbounds/list', '/panel/api/inbounds', '/api/inbounds/list', '/api/inbounds'];
   let lastError: any = null;
@@ -1270,22 +1449,28 @@ export const testApiConnection = async (config: XuiConfig): Promise<boolean> => 
   for (const ep of endpoints) {
     try {
       const { baseUrl, fullPath, fullUrl } = getApiEndpointUrl(config.panelUrl, ep);
-      const client = createAxiosInstance(baseUrl);
-      console.log(`[xuiService] [TEST API CONNECTION] Full request URL: ${fullUrl} | HTTP method: GET | Endpoint path: ${fullPath}`);
-      const response = await client.request({
-        url: fullPath,
-        method: 'GET',
-        headers
-      });
-      console.log(`[xuiService] [TEST API CONNECTION RESPONSE] Full request URL: ${fullUrl} | HTTP method: GET | Endpoint path: ${fullPath} | HTTP status: ${response.status} ${response.statusText} | Response body:`, JSON.stringify(response.data));
+      const safeTarget = sanitizeUrlForLog(fullUrl);
+      console.log(`[xuiService] [TEST API CONNECTION] Target: ${safeTarget} | HTTP method: GET | Endpoint path: ${sanitizeUrlForLog(fullPath)}`);
+      const response = options?.httpRequestFn
+        ? await options.httpRequestFn({ url: fullPath, baseUrl, method: 'GET', headers, maxRedirects: 0 })
+        : await createAxiosInstance(baseUrl).request({
+            url: fullPath,
+            method: 'GET',
+            headers,
+            maxRedirects: 0,
+          });
+      console.log(`[xuiService] [TEST API CONNECTION RESPONSE] Target: ${safeTarget} | HTTP method: GET | Endpoint path: ${sanitizeUrlForLog(fullPath)} | HTTP status: ${response.status} ${sanitizeLogMessage(response.statusText || '', secrets)}`);
 
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(`Connection test rejected unexpected HTTP redirect (status ${response.status}).`);
+      }
       if (response.status === 200 && (!response.data || response.data.success !== false)) {
         return true;
       }
       lastError = new Error(`Connection test failed: status ${response.status}`);
     } catch (e: any) {
       lastError = e;
-      logAxiosError(e);
+      logAxiosError(e, secrets);
     }
   }
 
@@ -13414,18 +13599,8 @@ export const resolveDiagnosticXuiConfigReadOnly = async (options?: {
     const doc = res?.data;
     const data = (doc && typeof doc.data === 'object' && doc.data !== null ? doc.data : {}) as Record<string, any>;
 
-    const panelUrl = String(data.panelUrl || process.env.XUI_PANEL_URL || '').trim();
-    const username = String(data.username || process.env.XUI_USERNAME || 'admin').trim();
-    const password = String(
-      data.password ||
-        data.apiToken ||
-        process.env.XUI_PASSWORD ||
-        process.env.XUI_API_TOKEN ||
-        ''
-    ).trim();
-    const apiToken = String(data.apiToken || process.env.XUI_API_TOKEN || password).trim();
-
-    if (!panelUrl) {
+    const resolvedBound = resolveBoundXuiConfigFromSettingsData(data);
+    if (!resolvedBound.ok) {
       return {
         ok: false,
         config: null,
@@ -13433,6 +13608,8 @@ export const resolveDiagnosticXuiConfigReadOnly = async (options?: {
         errorCode: 'panel_config_unavailable',
       };
     }
+
+    const { panelUrl, username = 'admin', password = '', apiToken = '' } = resolvedBound.config;
 
     try {
       validateXuiPanelUrl(panelUrl);

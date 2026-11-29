@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { supabase, supabaseAdmin, getSupabaseClient } from '../../lib/supabase.js';
+import { isUserAdminInDb } from '../middleware/authMiddleware.js';
 
 export const PAYMENT_SLIPS_BUCKET = 'payment-slips';
 const FALLBACK_BUCKETS = ['payment-slips', 'payment_slips'];
@@ -192,46 +193,11 @@ export function parsePaymentSlipReference(rawInput: string | null | undefined): 
 }
 
 /**
- * Checks whether a user is an admin strictly via database role (`profiles`, `user_roles`, or `users`).
+ * Checks whether a user is an admin strictly via the single authoritative
+ * backend database role lookup (`public.profiles.role` via `supabaseAdmin`).
  */
 export async function checkIsUserAdmin(userUid?: string, _userEmail?: string): Promise<boolean> {
-  if (!userUid) return false;
-
-  try {
-    const { data: profileData } = await supabase
-      .from('profiles')
-      .select('role')
-      .eq('id', userUid)
-      .maybeSingle();
-
-    if (profileData?.role === 'admin' || profileData?.role === 'super_admin') {
-      return true;
-    }
-
-    const { data: roleData } = await supabase
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', userUid)
-      .maybeSingle();
-
-    if (roleData?.role === 'admin' || roleData?.role === 'super_admin') {
-      return true;
-    }
-
-    const { data: userData } = await supabase
-      .from('users')
-      .select('role')
-      .or(`id.eq.${userUid},uid.eq.${userUid}`)
-      .maybeSingle();
-
-    if (userData?.role === 'admin' || userData?.role === 'super_admin') {
-      return true;
-    }
-  } catch (err) {
-    console.warn('[PaymentSlipService] Role check warning:', err);
-  }
-
-  return false;
+  return isUserAdminInDb(userUid);
 }
 
 /**

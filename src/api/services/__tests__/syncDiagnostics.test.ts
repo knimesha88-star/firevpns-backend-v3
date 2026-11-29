@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import adminRoutes from '../../routes/adminRoutes.js';
-import { adminMiddleware } from '../../middleware/adminMiddleware.js';
+import { adminMiddleware, createAdminMiddleware } from '../../middleware/adminMiddleware.js';
 import { createRateLimiter } from '../../middleware/rateLimitMiddleware.js';
 import { createSyncDiagnosticsHandlers } from '../../controllers/syncDiagnosticsController.js';
 import {
@@ -1075,18 +1075,57 @@ test('Real Express adminRoutes enforces 401 for unauthenticated/malformed tokens
     await realSrv.close();
   }
 
-  // Part B: Verify real adminMiddleware blocks non-admin authenticated customer (403)
-  const nonAdminApp = express();
-  nonAdminApp.use((req: any, _res, next) => {
+  // Part B1: Verify real adminMiddleware NEVER authorizes based solely on req.user without a valid Bearer token (401)
+  const noBearerApp = express();
+  noBearerApp.use((req: any, _res, next) => {
     req.user = { uid: 'non-admin-uid-test-never-exists', role: 'customer' };
     next();
   });
-  nonAdminApp.get('/api/admin/sync-diagnostics', adminMiddleware, (_req, res) => {
+  noBearerApp.get('/api/admin/sync-diagnostics', adminMiddleware, (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
+  const noBearerSrv = await startTestServer(noBearerApp);
+  try {
+    const res = await fetch(`${noBearerSrv.baseUrl}/api/admin/sync-diagnostics`);
+    assert.equal(res.status, 401);
+  } finally {
+    await noBearerSrv.close();
+  }
+
+  // Part B2: Verify adminMiddleware blocks live-verified non-admin authenticated customer (403)
+  const liveCustomerToken = [
+    Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+    Buffer.from(JSON.stringify({ sub: 'non-admin-uid-test-never-exists', exp: Math.floor(Date.now() / 1000) + 300 })).toString('base64url'),
+    'synthetic-sig',
+  ].join('.');
+  const nonAdminApp = express();
+  const nonAdminMw = createAdminMiddleware({
+    authClient: {
+      auth: {
+        getUser: async () => ({
+          data: { user: { id: 'non-admin-uid-test-never-exists', email: 'cust@example.test' } },
+          error: null,
+        }),
+      },
+    },
+    adminDb: {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: { role: 'customer' }, error: null }),
+          }),
+        }),
+      }),
+    },
+  });
+  nonAdminApp.get('/api/admin/sync-diagnostics', nonAdminMw, (_req, res) => {
     res.status(200).json({ ok: true });
   });
   const nonAdminSrv = await startTestServer(nonAdminApp);
   try {
-    const res = await fetch(`${nonAdminSrv.baseUrl}/api/admin/sync-diagnostics`);
+    const res = await fetch(`${nonAdminSrv.baseUrl}/api/admin/sync-diagnostics`, {
+      headers: { Authorization: `Bearer ${liveCustomerToken}` },
+    });
     assert.equal(res.status, 403);
   } finally {
     await nonAdminSrv.close();

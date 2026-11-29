@@ -480,11 +480,125 @@ export function isPaymentSlipStoragePathOwnedByUser(params: {
   return { valid: true };
 }
 
+async function verifyRenewTargetAccountOwnership(params: {
+  dbClient: any;
+  uid: string;
+  authEmail: string;
+  requestedUuid: string;
+  requestedAccountId: string;
+}): Promise<{
+  allowed: boolean;
+  verifiedTargetVpnAccount: any;
+}> {
+  const { dbClient, uid, authEmail, requestedUuid, requestedAccountId } = params;
+  let verifiedTargetVpnAccount: any = null;
+  let accById: any = null;
+  let accByUuid: any = null;
+
+  if (requestedAccountId) {
+    const { data: vAcc } = await dbClient
+      .from('vpn_accounts')
+      .select('*')
+      .eq('id', requestedAccountId)
+      .maybeSingle();
+    if (vAcc) accById = vAcc;
+  }
+
+  if (requestedUuid) {
+    const { data: vAcc } = await dbClient
+      .from('vpn_accounts')
+      .select('*')
+      .eq('uuid', requestedUuid)
+      .maybeSingle();
+    if (vAcc) accByUuid = vAcc;
+  }
+
+  // Check ownership on ALL fetched vpn_accounts rows first
+  for (const candidateAcc of [accById, accByUuid].filter(Boolean)) {
+    const accOwnerUid = String(candidateAcc.user_id || '').trim();
+    const accOwnerEmail = String(candidateAcc.email || '').trim().toLowerCase();
+    const uidMatches = Boolean(accOwnerUid && accOwnerUid === uid);
+    const emailMatches = Boolean(!accOwnerUid && accOwnerEmail && accOwnerEmail === authEmail);
+    if (!uidMatches && !emailMatches && !(accOwnerEmail && accOwnerEmail === authEmail)) {
+      return { allowed: false, verifiedTargetVpnAccount: null };
+    }
+  }
+
+  verifiedTargetVpnAccount = accByUuid || accById || null;
+
+  const effectiveUuid = requestedUuid || String(verifiedTargetVpnAccount?.uuid || '').trim();
+  if (effectiveUuid) {
+    const [{ data: cfgRow }, { data: ordRow }] = await Promise.all([
+      dbClient
+        .from('vpn_configs')
+        .select('id, customer_uid, order_id, uuid')
+        .eq('uuid', effectiveUuid)
+        .maybeSingle(),
+      dbClient
+        .from('orders')
+        .select('id, customer_id, email, client_uuid')
+        .eq('client_uuid', effectiveUuid)
+        .maybeSingle(),
+    ]);
+
+    if (cfgRow) {
+      const cfgOwnerUid = String(cfgRow.customer_uid || '').trim();
+      if (cfgOwnerUid && cfgOwnerUid !== uid) {
+        const ordOwnerEmail = String(ordRow?.email || '').trim().toLowerCase();
+        if (!(ordOwnerEmail && ordOwnerEmail === authEmail)) {
+          return { allowed: false, verifiedTargetVpnAccount: null };
+        }
+      }
+    }
+
+    if (ordRow) {
+      const ordOwnerUid = String(ordRow.customer_id || '').trim();
+      const ordOwnerEmail = String(ordRow.email || '').trim().toLowerCase();
+      const ordUidMatch = Boolean(ordOwnerUid && ordOwnerUid === uid);
+      const ordEmailMatch = Boolean(ordOwnerEmail && ordOwnerEmail === authEmail);
+      if (!ordUidMatch && !ordEmailMatch) {
+        return { allowed: false, verifiedTargetVpnAccount: null };
+      }
+    }
+  }
+
+  return { allowed: true, verifiedTargetVpnAccount };
+}
+
 export const validateRenewPrice = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const uid = String(req.user?.uid || '').trim();
+    const authEmail = String(req.user?.email || '').trim().toLowerCase();
+    if (!uid || !authEmail) {
+      res.status(401).json({ success: false, valid: false, error: 'Unauthorized: Authentication required.' });
+      return;
+    }
+
     const body = req.body || {};
     const durationMonths = Number(body.durationMonths || body.duration || 1);
     const expectedAmount = body.expectedAmount !== undefined ? Number(body.expectedAmount) : undefined;
+    const dbClient = (req as any).dbClient || supabaseAdmin || supabase;
+
+    const requestedUuid = String(body.vpnAccountUuid || body.uuid || '').trim();
+    const requestedAccountId = String(body.vpnAccountId || body.vpn_account_id || '').trim();
+
+    if (requestedUuid || requestedAccountId) {
+      const ownership = await verifyRenewTargetAccountOwnership({
+        dbClient,
+        uid,
+        authEmail,
+        requestedUuid,
+        requestedAccountId,
+      });
+      if (!ownership.allowed) {
+        res.status(403).json({
+          success: false,
+          valid: false,
+          error: 'Forbidden: You do not own the selected VPN account.',
+        });
+        return;
+      }
+    }
 
     const verified = await verifyRenewalCheckoutPrice({
       durationMonths,
@@ -498,8 +612,9 @@ export const validateRenewPrice = async (req: AuthRequest, res: Response): Promi
       planName: body.planName || body.plan_name || body.plan || null,
       category: body.category || null,
       packageType: body.packageType || body.package_type || null,
-      vpnAccountUuid: body.vpnAccountUuid || body.uuid || null,
-      vpnAccountId: body.vpnAccountId || body.vpn_account_id || null,
+      vpnAccountUuid: requestedUuid || null,
+      vpnAccountId: requestedAccountId || null,
+      dbClient,
     });
 
     if (
@@ -526,6 +641,7 @@ export const validateRenewPrice = async (req: AuthRequest, res: Response): Promi
     console.warn('[RenewController] validateRenewPrice error:', error?.message || error);
     res.status(400).json({
       valid: false,
+      ...(error?.code ? { code: error.code } : {}),
       error: error?.message || 'Failed to validate renewal price.',
     });
   }
@@ -584,40 +700,27 @@ export const createRenewRequest = async (req: AuthRequest, res: Response): Promi
       }
     }
 
-    // Verify customer ownership of the target VPN account if uuid or vpn_account_id is supplied
+    // Verify customer ownership of the target VPN account BEFORE resolving its package category
     const requestedUuid = String(data.uuid || data.vpnAccountUuid || '').trim();
     const requestedAccountId = String(data.vpn_account_id || data.vpnAccountId || '').trim();
     let verifiedTargetVpnAccount: any = null;
 
-    if (requestedAccountId) {
-      const { data: vAcc } = await dbClient
-        .from('vpn_accounts')
-        .select('*')
-        .eq('id', requestedAccountId)
-        .maybeSingle();
-      if (vAcc) verifiedTargetVpnAccount = vAcc;
-    }
-    if (!verifiedTargetVpnAccount && requestedUuid) {
-      const { data: vAcc } = await dbClient
-        .from('vpn_accounts')
-        .select('*')
-        .eq('uuid', requestedUuid)
-        .maybeSingle();
-      if (vAcc) verifiedTargetVpnAccount = vAcc;
-    }
-
-    if (verifiedTargetVpnAccount) {
-      const accOwnerUid = String(verifiedTargetVpnAccount.user_id || '').trim();
-      const accOwnerEmail = String(verifiedTargetVpnAccount.email || '').trim().toLowerCase();
-      const uidMatches = Boolean(accOwnerUid && accOwnerUid === uid);
-      const emailMatches = Boolean(!accOwnerUid && accOwnerEmail && accOwnerEmail === customerEmail);
-      if (!uidMatches && !emailMatches && !(accOwnerEmail && accOwnerEmail === customerEmail)) {
+    if (requestedUuid || requestedAccountId) {
+      const ownership = await verifyRenewTargetAccountOwnership({
+        dbClient,
+        uid,
+        authEmail: customerEmail,
+        requestedUuid,
+        requestedAccountId,
+      });
+      if (!ownership.allowed) {
         res.status(403).json({
           success: false,
           error: 'Forbidden: You do not own the selected VPN account.',
         });
         return;
       }
+      verifiedTargetVpnAccount = ownership.verifiedTargetVpnAccount;
     }
 
     // Duplicate-submission protection: if an identical renewal request for this customer & slip was created within the last 2 minutes, return it
@@ -747,6 +850,7 @@ export const createRenewRequest = async (req: AuthRequest, res: Response): Promi
       packageType: data.packageType || data.package_type || null,
       vpnAccountUuid: requestedUuid || null,
       vpnAccountId: requestedAccountId || null,
+      dbClient,
     });
 
     if (verified.category === 'ROUTER' && submittedFiniteGb !== null) {
@@ -754,6 +858,18 @@ export const createRenewRequest = async (req: AuthRequest, res: Response): Promi
         success: false,
         code: 'CONFLICTING_PACKAGE_CATEGORY_METADATA',
         error: 'Router packages do not support the SIM 100GB tier.',
+      });
+      return;
+    }
+
+    if (
+      verified.category === 'SIM' &&
+      String(data.planId || data.plan_id || '').trim().toLowerCase() === 'router_unlimited'
+    ) {
+      res.status(400).json({
+        success: false,
+        code: 'CONFLICTING_PACKAGE_CATEGORY_METADATA',
+        error: 'SIM VPN accounts cannot be renewed with the Router Unlimited tier.',
       });
       return;
     }
@@ -1121,7 +1237,11 @@ export const createRenewRequest = async (req: AuthRequest, res: Response): Promi
     });
   } catch (error: any) {
     console.error('[RenewController] Error processing renewal request:', error?.message || error);
-    res.status(400).json({ error: error?.message || 'Failed to process renewal request' });
+    res.status(400).json({
+      success: false,
+      ...(error?.code ? { code: error.code } : {}),
+      error: error?.message || 'Failed to process renewal request',
+    });
   }
 };
 

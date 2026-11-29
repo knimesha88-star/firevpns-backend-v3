@@ -21,17 +21,31 @@ export const getProfile = async (req: AuthRequest, res: Response): Promise<void>
 };
 
 export const updateProfile = async (req: AuthRequest, res: Response): Promise<void> => {
+  let clientClosed = false;
+  if (typeof res?.on === 'function') {
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        clientClosed = true;
+      }
+    });
+  }
+
   try {
     const uid = req.user?.uid;
     if (!uid) {
       res.status(400).json({ error: 'No uid found' });
       return;
     }
-    const profile = await userService.updateUserProfile(uid, req.body);
+    const profile = await userService.updateUserProfile(uid, req.body, {
+      shouldAbort: () => clientClosed,
+    });
     res.json({ success: true, profile });
   } catch (error: any) {
-    if (error?.statusCode === 400) {
-      res.status(400).json({ error: error.message || 'Invalid profile input.' });
+    if (error?.statusCode === 400 || error?.statusCode === 403 || error?.statusCode === 409) {
+      res.status(error.statusCode).json({
+        error: error.message || 'Invalid profile input.',
+        ...(error.code ? { code: error.code } : {}),
+      });
       return;
     }
     res.status(500).json({ error: 'Failed to update profile.' });

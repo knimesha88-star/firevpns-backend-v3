@@ -10,48 +10,362 @@ var __export = (target, all) => {
 
 // src/lib/supabase.ts
 import { createClient } from "@supabase/supabase-js";
-var supabaseUrl, serviceRoleKey, fetchWithTimeout, supabaseAdmin, supabase, hasDedicatedServiceRoleKey, getSupabaseClient, getAuthenticatedSupabase;
+var DEFAULT_SUPABASE_URL, DEFAULT_PUBLIC_ANON_KEY, SERVICE_ROLE_CLIENT_MARKER, PUBLIC_OR_SCOPED_CLIENT_MARKER, SERVICE_ROLE_UNAVAILABLE_MARKER, SANITIZED_UNAVAILABLE_MESSAGE, DEFAULT_PRIVILEGE_CACHE_TTL_MS, DEFAULT_PRIVILEGE_PROBE_TIMEOUT_MS, verifiedServiceRoleCache, inFlightServiceRoleVerifications, tagClient, fetchWithTimeout, decodeJwtPayload, isValidServiceRoleKey, isRealSupabaseClientShape, createUnavailableServiceRoleClient, isServiceRoleClientAvailable, isMissingRpcError, verifyServiceRolePrivilegesReadOnly, createSupabaseClients, defaultClients, isServiceRoleConfigured, supabasePublic, supabaseAdmin, supabase, getSupabaseClient, getAuthenticatedSupabase, getPublicSupabaseClient;
 var init_supabase = __esm({
   "src/lib/supabase.ts"() {
     "use strict";
-    supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || "https://pqjgtjiqxltymnbdgxwc.supabase.co";
-    serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || "sb_publishable_yUbm1pnfUsJy0GeUHXtYGA_iu9XRdSb";
+    DEFAULT_SUPABASE_URL = "https://pqjgtjiqxltymnbdgxwc.supabase.co";
+    DEFAULT_PUBLIC_ANON_KEY = "sb_publishable_yUbm1pnfUsJy0GeUHXtYGA_iu9XRdSb";
+    SERVICE_ROLE_CLIENT_MARKER = Symbol.for("firevpns.supabase.service_role_client");
+    PUBLIC_OR_SCOPED_CLIENT_MARKER = Symbol.for("firevpns.supabase.public_or_scoped_client");
+    SERVICE_ROLE_UNAVAILABLE_MARKER = Symbol.for("firevpns.supabase.service_role_unavailable");
+    SANITIZED_UNAVAILABLE_MESSAGE = "Privileged database client is unavailable.";
+    DEFAULT_PRIVILEGE_CACHE_TTL_MS = 60 * 1e3;
+    DEFAULT_PRIVILEGE_PROBE_TIMEOUT_MS = 5e3;
+    verifiedServiceRoleCache = /* @__PURE__ */ new WeakMap();
+    inFlightServiceRoleVerifications = /* @__PURE__ */ new WeakMap();
+    tagClient = (client, marker) => {
+      if (!client || typeof client !== "object") return;
+      try {
+        Object.defineProperty(client, marker, {
+          value: true,
+          enumerable: false,
+          configurable: false,
+          writable: false
+        });
+      } catch {
+        client[marker] = true;
+      }
+    };
     fetchWithTimeout = (input, init) => {
       const timeoutSignal = AbortSignal.timeout(15e3);
       const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
       return fetch(input, { ...init, signal });
     };
-    supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false
-      },
-      global: {
-        fetch: fetchWithTimeout
+    decodeJwtPayload = (token) => {
+      try {
+        const parts = token.split(".");
+        if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+          return null;
+        }
+        const payloadB64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const padLen = (4 - payloadB64.length % 4) % 4;
+        const decoded = Buffer.from(payloadB64 + "=".repeat(padLen), "base64").toString("utf8");
+        const parsed = JSON.parse(decoded);
+        return parsed && typeof parsed === "object" ? parsed : null;
+      } catch {
+        return null;
       }
-    });
-    supabase = supabaseAdmin;
-    hasDedicatedServiceRoleKey = Boolean(
-      process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY
-    );
-    getSupabaseClient = (token) => {
-      if (hasDedicatedServiceRoleKey || !token) {
-        return supabaseAdmin;
+    };
+    isValidServiceRoleKey = (candidate, knownPublicKeys = [], nowMs = Date.now()) => {
+      const key = String(candidate || "").trim();
+      if (!key || key.length < 20) return false;
+      if (key.startsWith("sb_publishable_")) return false;
+      const normalizedPublicKeys = new Set(
+        [DEFAULT_PUBLIC_ANON_KEY, ...knownPublicKeys].map((k) => String(k || "").trim()).filter(Boolean)
+      );
+      if (normalizedPublicKeys.has(key)) return false;
+      if (key.startsWith("sb_secret_")) {
+        return key.length >= 24;
       }
-      return createClient(supabaseUrl, serviceRoleKey, {
+      if (key.includes(".")) {
+        const payload = decodeJwtPayload(key);
+        if (!payload) return false;
+        if (String(payload.role || "").toLowerCase().trim() !== "service_role") {
+          return false;
+        }
+        if (typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
+          if (payload.exp * 1e3 <= nowMs) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return false;
+    };
+    isRealSupabaseClientShape = (client) => {
+      if (!client || typeof client !== "object") return false;
+      return "supabaseUrl" in client || "supabaseKey" in client || "rest" in client;
+    };
+    createUnavailableServiceRoleClient = () => {
+      const unavailableError = {
+        code: "SERVICE_ROLE_UNAVAILABLE",
+        message: SANITIZED_UNAVAILABLE_MESSAGE,
+        details: null,
+        hint: null
+      };
+      const unavailableResponse = { data: null, error: unavailableError };
+      const makeQueryBuilder = () => {
+        const builder = new Proxy(
+          {},
+          {
+            get(_target, prop) {
+              if (prop === SERVICE_ROLE_UNAVAILABLE_MARKER) return true;
+              if (prop === "then") {
+                return (resolve) => Promise.resolve(unavailableResponse).then(resolve);
+              }
+              if (prop === "maybeSingle" || prop === "single") {
+                return async () => unavailableResponse;
+              }
+              return () => builder;
+            }
+          }
+        );
+        return builder;
+      };
+      const storageBucketStub = new Proxy(
+        {},
+        {
+          get(_target, prop) {
+            if (prop === SERVICE_ROLE_UNAVAILABLE_MARKER) return true;
+            return async () => unavailableResponse;
+          }
+        }
+      );
+      const unavailableClient = {
+        from: () => makeQueryBuilder(),
+        schema: () => ({ from: () => makeQueryBuilder(), rpc: async () => unavailableResponse }),
+        rpc: async () => unavailableResponse,
+        storage: {
+          getBucket: async () => unavailableResponse,
+          createBucket: async () => unavailableResponse,
+          updateBucket: async () => unavailableResponse,
+          deleteBucket: async () => unavailableResponse,
+          listBuckets: async () => unavailableResponse,
+          from: () => storageBucketStub
+        },
+        auth: {
+          getUser: async () => ({ data: { user: null }, error: unavailableError }),
+          admin: new Proxy(
+            {},
+            {
+              get() {
+                return async () => unavailableResponse;
+              }
+            }
+          )
+        }
+      };
+      tagClient(unavailableClient, SERVICE_ROLE_UNAVAILABLE_MARKER);
+      return unavailableClient;
+    };
+    isServiceRoleClientAvailable = (client = supabaseAdmin) => {
+      if (!client || typeof client !== "object") return false;
+      if (client[SERVICE_ROLE_UNAVAILABLE_MARKER] === true) return false;
+      if (client[PUBLIC_OR_SCOPED_CLIENT_MARKER] === true) return false;
+      if (client[SERVICE_ROLE_CLIENT_MARKER] === true) return true;
+      if (isRealSupabaseClientShape(client)) return false;
+      return typeof client.from === "function";
+    };
+    isMissingRpcError = (error) => {
+      if (!error) return false;
+      const code = String(error.code || "").toUpperCase().trim();
+      const msg = String(error.message || "").toLowerCase();
+      return code === "PGRST202" || code === "42883" || msg.includes("could not find the function") || msg.includes("function") && msg.includes("does not exist");
+    };
+    verifyServiceRolePrivilegesReadOnly = async (client = supabaseAdmin, options) => {
+      if (!isServiceRoleClientAvailable(client)) {
+        return {
+          ok: false,
+          mode: "unavailable",
+          reason: SANITIZED_UNAVAILABLE_MESSAGE
+        };
+      }
+      const now = Date.now();
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const timeoutMs = Math.max(250, options?.timeoutMs ?? DEFAULT_PRIVILEGE_PROBE_TIMEOUT_MS);
+      const cacheTtlMs = Math.max(0, options?.cacheTtlMs ?? DEFAULT_PRIVILEGE_CACHE_TTL_MS);
+      if (!forceRefresh && cacheTtlMs > 0) {
+        const cached = verifiedServiceRoleCache.get(client);
+        if (cached && cached.expiresAt > now) {
+          return cached.result;
+        }
+      }
+      if (!forceRefresh) {
+        const inFlight = inFlightServiceRoleVerifications.get(client);
+        if (inFlight) {
+          return inFlight;
+        }
+      }
+      const probePromise = (async () => {
+        try {
+          const executeProbes = async () => {
+            if (typeof client.auth?.admin?.listUsers !== "function") {
+              return {
+                ok: false,
+                mode: "unavailable",
+                reason: SANITIZED_UNAVAILABLE_MESSAGE
+              };
+            }
+            const authAdminRes = await client.auth.admin.listUsers({ page: 1, perPage: 1 });
+            if (authAdminRes?.error || !Array.isArray(authAdminRes?.data?.users)) {
+              return {
+                ok: false,
+                mode: "unavailable",
+                reason: SANITIZED_UNAVAILABLE_MESSAGE
+              };
+            }
+            if (typeof client.rpc === "function") {
+              const rpcRes = await client.rpc("_ec_verify_service_role_readonly");
+              if (!rpcRes?.error) {
+                const payload = rpcRes?.data;
+                const trusted = payload && typeof payload === "object" && payload.ok === true && payload.is_trusted_actor === true && String(payload.db_role || "").toLowerCase().trim() === "service_role";
+                if (trusted) {
+                  return {
+                    ok: true,
+                    mode: "rpc_and_auth_admin",
+                    verifiedAt: Date.now()
+                  };
+                }
+                return {
+                  ok: false,
+                  mode: "unavailable",
+                  reason: SANITIZED_UNAVAILABLE_MESSAGE
+                };
+              }
+              if (!isMissingRpcError(rpcRes.error)) {
+                return {
+                  ok: false,
+                  mode: "unavailable",
+                  reason: SANITIZED_UNAVAILABLE_MESSAGE
+                };
+              }
+            }
+            if (typeof client.from !== "function") {
+              return {
+                ok: false,
+                mode: "unavailable",
+                reason: SANITIZED_UNAVAILABLE_MESSAGE
+              };
+            }
+            const profilesHeadRes = await client.from("profiles").select("id", { count: "exact", head: true }).limit(1);
+            if (profilesHeadRes?.error) {
+              return {
+                ok: false,
+                mode: "unavailable",
+                reason: SANITIZED_UNAVAILABLE_MESSAGE
+              };
+            }
+            return {
+              ok: true,
+              mode: "profiles_head_and_auth_admin",
+              verifiedAt: Date.now()
+            };
+          };
+          const result = await Promise.race([
+            executeProbes(),
+            new Promise(
+              (resolve) => setTimeout(
+                () => resolve({
+                  ok: false,
+                  mode: "unavailable",
+                  reason: SANITIZED_UNAVAILABLE_MESSAGE
+                }),
+                timeoutMs
+              )
+            )
+          ]);
+          if (result.ok && cacheTtlMs > 0) {
+            verifiedServiceRoleCache.set(client, {
+              result,
+              expiresAt: Date.now() + cacheTtlMs
+            });
+          } else if (!result.ok) {
+            verifiedServiceRoleCache.delete(client);
+          }
+          return result;
+        } catch {
+          verifiedServiceRoleCache.delete(client);
+          return {
+            ok: false,
+            mode: "unavailable",
+            reason: SANITIZED_UNAVAILABLE_MESSAGE
+          };
+        } finally {
+          inFlightServiceRoleVerifications.delete(client);
+        }
+      })();
+      inFlightServiceRoleVerifications.set(client, probePromise);
+      return probePromise;
+    };
+    createSupabaseClients = (env = process.env, options) => {
+      const url = String(env.VITE_SUPABASE_URL || env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
+      const publicAnonKey = String(
+        env.VITE_SUPABASE_ANON_KEY || env.SUPABASE_ANON_KEY || DEFAULT_PUBLIC_ANON_KEY
+      ).trim();
+      const candidateServiceKey = String(
+        env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_KEY || ""
+      ).trim();
+      const activeFetch = options?.fetchFn || fetchWithTimeout;
+      const hasValidServiceRoleKey = isValidServiceRoleKey(candidateServiceKey, [
+        env.VITE_SUPABASE_ANON_KEY,
+        env.SUPABASE_ANON_KEY,
+        DEFAULT_PUBLIC_ANON_KEY
+      ]);
+      const publicClient = createClient(url, publicAnonKey, {
         auth: {
           persistSession: false,
           autoRefreshToken: false
         },
         global: {
-          fetch: fetchWithTimeout,
-          headers: {
-            Authorization: `Bearer ${token}`
-          }
+          fetch: activeFetch
         }
       });
+      tagClient(publicClient, PUBLIC_OR_SCOPED_CLIENT_MARKER);
+      const adminClient = hasValidServiceRoleKey ? createClient(url, candidateServiceKey, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false
+        },
+        global: {
+          fetch: activeFetch
+        }
+      }) : createUnavailableServiceRoleClient();
+      if (hasValidServiceRoleKey) {
+        tagClient(adminClient, SERVICE_ROLE_CLIENT_MARKER);
+      }
+      const getScopedClient = (token) => {
+        if (hasValidServiceRoleKey) {
+          return adminClient;
+        }
+        const cleanToken = String(token || "").trim();
+        if (!cleanToken) {
+          return adminClient;
+        }
+        const scopedClient = createClient(url, publicAnonKey, {
+          auth: {
+            persistSession: false,
+            autoRefreshToken: false
+          },
+          global: {
+            fetch: activeFetch,
+            headers: {
+              Authorization: `Bearer ${cleanToken}`
+            }
+          }
+        });
+        tagClient(scopedClient, PUBLIC_OR_SCOPED_CLIENT_MARKER);
+        return scopedClient;
+      };
+      return {
+        supabaseUrl: url,
+        isServiceRoleConfigured: hasValidServiceRoleKey,
+        supabasePublic: publicClient,
+        supabaseAdmin: adminClient,
+        supabase: adminClient,
+        getSupabaseClient: getScopedClient,
+        getAuthenticatedSupabase: getScopedClient,
+        getPublicSupabaseClient: () => publicClient
+      };
     };
-    getAuthenticatedSupabase = getSupabaseClient;
+    defaultClients = createSupabaseClients(process.env);
+    isServiceRoleConfigured = defaultClients.isServiceRoleConfigured;
+    supabasePublic = defaultClients.supabasePublic;
+    supabaseAdmin = defaultClients.supabaseAdmin;
+    supabase = defaultClients.supabase;
+    getSupabaseClient = defaultClients.getSupabaseClient;
+    getAuthenticatedSupabase = defaultClients.getAuthenticatedSupabase;
+    getPublicSupabaseClient = defaultClients.getPublicSupabaseClient;
   }
 });
 
@@ -1755,6 +2069,185 @@ var init_notificationService = __esm({
   }
 });
 
+// src/api/middleware/authMiddleware.ts
+var verifiedTokenCache, TOKEN_CACHE_TTL_MS, liveAuthVerificationByRequest, LIVE_VERIFICATION_REQUEST_WINDOW_MS, recordLiveAuthVerification, getLiveAuthVerification, isPrivilegedRole, getJwtExpirationMs, extractBearerToken, resolveUserRoleFromDb, isUserAdminInDb, verifyAccessTokenLive, createAuthMiddleware, authMiddleware;
+var init_authMiddleware = __esm({
+  "src/api/middleware/authMiddleware.ts"() {
+    "use strict";
+    init_supabase();
+    verifiedTokenCache = /* @__PURE__ */ new Map();
+    TOKEN_CACHE_TTL_MS = 45 * 1e3;
+    liveAuthVerificationByRequest = /* @__PURE__ */ new WeakMap();
+    LIVE_VERIFICATION_REQUEST_WINDOW_MS = 5e3;
+    recordLiveAuthVerification = (req, record) => {
+      liveAuthVerificationByRequest.set(req, record);
+    };
+    getLiveAuthVerification = (req, expectedToken, expectedAuthClient, nowMs = Date.now()) => {
+      const entry = liveAuthVerificationByRequest.get(req);
+      if (!entry) return null;
+      if (entry.token !== expectedToken) return null;
+      if (entry.authClient !== expectedAuthClient) return null;
+      if (nowMs - entry.verifiedAtMs > LIVE_VERIFICATION_REQUEST_WINDOW_MS) return null;
+      if (entry.jwtExpMs !== null && entry.jwtExpMs <= nowMs) return null;
+      if (!entry.userId) return null;
+      return { userId: entry.userId, email: entry.email };
+    };
+    isPrivilegedRole = (role) => {
+      const norm = String(role || "").toLowerCase().trim();
+      return norm === "admin" || norm === "super_admin";
+    };
+    getJwtExpirationMs = (token) => {
+      try {
+        const parts = token.split(".");
+        if (parts.length !== 3) return null;
+        const payloadB64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const padLen = (4 - payloadB64.length % 4) % 4;
+        const decoded = Buffer.from(payloadB64 + "=".repeat(padLen), "base64").toString("utf8");
+        const payload = JSON.parse(decoded);
+        if (typeof payload?.exp === "number" && Number.isFinite(payload.exp)) {
+          return payload.exp * 1e3;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+    extractBearerToken = (req) => {
+      const authHeader = req.headers?.authorization || req.headers?.Authorization || (typeof req.header === "function" ? req.header("Authorization") : void 0);
+      if (!authHeader || !String(authHeader).startsWith("Bearer ")) {
+        return null;
+      }
+      const token = String(authHeader).slice(7).trim();
+      if (!token || token.split(".").length !== 3) {
+        return null;
+      }
+      return token;
+    };
+    resolveUserRoleFromDb = async (uid, adminDb = supabaseAdmin) => {
+      if (!uid || !isServiceRoleClientAvailable(adminDb)) return "customer";
+      try {
+        const { data: profileData, error } = await adminDb.from("profiles").select("role").eq("id", uid).maybeSingle();
+        if (error || !profileData?.role) {
+          return "customer";
+        }
+        const normalized = String(profileData.role).toLowerCase().trim();
+        return normalized || "customer";
+      } catch (err) {
+        console.warn("[AuthMiddleware] Database role lookup warning:", err?.message || err);
+        return "customer";
+      }
+    };
+    isUserAdminInDb = async (uid, adminDb = supabaseAdmin) => {
+      if (!uid) return false;
+      const role = await resolveUserRoleFromDb(uid, adminDb);
+      return isPrivilegedRole(role);
+    };
+    verifyAccessTokenLive = async (token, authClient = supabasePublic) => {
+      const expMs = getJwtExpirationMs(token);
+      if (expMs !== null && expMs <= Date.now()) {
+        verifiedTokenCache.delete(token);
+        const expErr = new Error("TOKEN_EXPIRED");
+        expErr.code = "TOKEN_EXPIRED";
+        throw expErr;
+      }
+      const authResult = await Promise.race([
+        authClient.auth.getUser(token),
+        new Promise(
+          (_, reject) => setTimeout(() => reject(new Error("AUTH_SERVICE_TIMEOUT")), 5e3)
+        )
+      ]);
+      const { data, error } = authResult || {};
+      const user = data?.user;
+      if (error || !user || !user.id) {
+        verifiedTokenCache.delete(token);
+        const invErr = new Error("TOKEN_INVALID");
+        invErr.code = "TOKEN_INVALID";
+        throw invErr;
+      }
+      return user;
+    };
+    createAuthMiddleware = (deps) => {
+      const authClient = deps?.authClient !== void 0 ? deps.authClient : supabasePublic;
+      const adminDb = deps?.adminDb !== void 0 ? deps.adminDb : supabaseAdmin;
+      const tokenCache = deps?.tokenCache || verifiedTokenCache;
+      const ttlMs = deps?.tokenCacheTtlMs ?? TOKEN_CACHE_TTL_MS;
+      return async (req, res, next) => {
+        const authHeader = req.headers?.authorization || req.headers?.Authorization || (typeof req.header === "function" ? req.header("Authorization") : void 0);
+        if (!authHeader || !String(authHeader).startsWith("Bearer ")) {
+          res.status(401).json({ error: "Unauthorized: No token provided" });
+          return;
+        }
+        const token = String(authHeader).slice(7).trim();
+        if (!token || token.split(".").length !== 3) {
+          res.status(401).json({ error: "Unauthorized: Malformed token" });
+          return;
+        }
+        const now = Date.now();
+        const jwtExpMs = getJwtExpirationMs(token);
+        if (jwtExpMs !== null && jwtExpMs <= now) {
+          tokenCache.delete(token);
+          res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
+          return;
+        }
+        const cached = tokenCache.get(token);
+        if (cached && cached.expiresAt > now) {
+          const freshRole = await resolveUserRoleFromDb(cached.authUser.id, adminDb);
+          if (!isPrivilegedRole(freshRole)) {
+            req.user = {
+              ...cached.authUser,
+              uid: cached.authUser.id,
+              email: cached.authUser.email || "",
+              role: freshRole
+            };
+            next();
+            return;
+          }
+          tokenCache.delete(token);
+        }
+        try {
+          const user = await verifyAccessTokenLive(token, authClient);
+          const dbRole = await resolveUserRoleFromDb(user.id, adminDb);
+          const userObj = {
+            ...user,
+            uid: user.id,
+            email: user.email || "",
+            role: dbRole
+          };
+          recordLiveAuthVerification(req, {
+            token,
+            userId: user.id,
+            email: user.email || "",
+            authClient,
+            verifiedAtMs: Date.now(),
+            jwtExpMs
+          });
+          if (!isPrivilegedRole(dbRole)) {
+            if (tokenCache.size > 500) {
+              tokenCache.clear();
+            }
+            const boundedExpiry = jwtExpMs !== null ? Math.min(now + ttlMs, jwtExpMs) : now + ttlMs;
+            if (boundedExpiry > now) {
+              tokenCache.set(token, { authUser: user, expiresAt: boundedExpiry });
+            }
+          } else {
+            tokenCache.delete(token);
+          }
+          req.user = userObj;
+          next();
+        } catch (error) {
+          if (error?.message === "AUTH_SERVICE_TIMEOUT") {
+            console.error("[AuthMiddleware] Supabase token verification timed out.");
+            res.status(503).json({ error: "Authentication service temporarily unavailable. Please retry." });
+            return;
+          }
+          res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
+        }
+      };
+    };
+    authMiddleware = createAuthMiddleware();
+  }
+});
+
 // src/api/services/adminService.ts
 var getDashboardStats, getAllUsers;
 var init_adminService = __esm({
@@ -3025,6 +3518,7 @@ var init_discountService = __esm({
 // src/api/services/specialOfferService.ts
 var specialOfferService_exports = {};
 __export(specialOfferService_exports, {
+  RenewalPackageCategoryConflictError: () => RenewalPackageCategoryConflictError,
   calculateSpecialOfferPackageBreakdown: () => calculateSpecialOfferPackageBreakdown,
   computeSpecialOfferStatus: () => computeSpecialOfferStatus,
   createSpecialOffer: () => createSpecialOffer,
@@ -3107,8 +3601,48 @@ function computeSpecialOfferStatus(offer, nowMs = Date.now()) {
 function isSpecialOfferActiveAndVisible(offer, nowMs = Date.now()) {
   return computeSpecialOfferStatus(offer, nowMs) === "Active";
 }
+function normalizeExplicitVpnCategory(raw) {
+  const norm = String(raw || "").trim().toUpperCase();
+  if (norm === "ROUTER") return "ROUTER";
+  if (norm === "SIM") return "SIM";
+  return null;
+}
+function hasRouterAccountHint(text) {
+  const tokens = String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return tokens.some(
+    (t) => t === "router" || t === "fiber" || t === "fibre" || t === "slt" || t.startsWith("slt")
+  );
+}
+function hasFinite100GbHint(text) {
+  return /100\s*gb|sim_100/i.test(String(text || ""));
+}
+function resolveAuthoritativePackageCandidate(cand, pkgList) {
+  const trimmed = String(cand || "").trim();
+  if (!trimmed) return null;
+  const lowerCand = trimmed.toLowerCase();
+  if (lowerCand === "sim 100gb" || lowerCand === "sim_100" || lowerCand === "sim unlimited" || lowerCand === "sim_unlimited" || lowerCand === "router unlimited" || lowerCand === "router_unlimited") {
+    return null;
+  }
+  const fromList = pkgList.find((p) => {
+    const ids = getAllIdentifiersForPackage(p.id, p.name, [p.templateId, ...p.aliases || []]);
+    return ids.has(lowerCand);
+  });
+  if (fromList) return fromList;
+  const canonical = findCanonicalPackage(trimmed, pkgList);
+  if (canonical) return canonical;
+  const normalizedCand = lowerCand.replace(/[_-]+/g, " ");
+  const sortedPool = [...pkgList].sort((a, b) => b.name.length - a.name.length);
+  for (const pkg of sortedPool) {
+    const pkgNameLower = pkg.name.toLowerCase();
+    const pkgIdSpaced = pkg.id.toLowerCase().replace(/[_-]+/g, " ");
+    if (pkgNameLower.length >= 4 && normalizedCand.includes(pkgNameLower) || pkgIdSpaced.length >= 4 && normalizedCand.includes(pkgIdSpaced)) {
+      return pkg;
+    }
+  }
+  return null;
+}
 function resolveVpnAccountPackage(input, availablePackages) {
-  const pkgList = availablePackages && availablePackages.length > 0 ? availablePackages : [];
+  const pkgList = availablePackages && availablePackages.length > 0 ? availablePackages : DEFAULT_STORE_PACKAGES;
   const candidateStrings = [
     input.packageId,
     input.packageName,
@@ -3130,17 +3664,17 @@ function resolveVpnAccountPackage(input, availablePackages) {
       matchedPackage = fromList;
       break;
     }
-    const canonical = findCanonicalPackage(cand);
+    const canonical = findCanonicalPackage(cand, pkgList);
     if (canonical) {
       matchedPackage = canonical;
       break;
     }
   }
   if (!matchedPackage) {
-    const searchPool = pkgList.length > 0 ? pkgList : [];
+    const sortedSearchPool = [...pkgList].sort((a, b) => b.name.length - a.name.length);
     for (const cand of candidateStrings) {
       const normalizedCand = cand.toLowerCase().replace(/[_-]+/g, " ");
-      for (const pkg of searchPool) {
+      for (const pkg of sortedSearchPool) {
         const pkgNameLower = pkg.name.toLowerCase();
         const pkgIdSpaced = pkg.id.toLowerCase().replace(/[_-]+/g, " ");
         if (pkgNameLower.length >= 4 && normalizedCand.includes(pkgNameLower) || pkgIdSpaced.length >= 4 && normalizedCand.includes(pkgIdSpaced)) {
@@ -3151,26 +3685,51 @@ function resolveVpnAccountPackage(input, availablePackages) {
       if (matchedPackage) break;
     }
   }
-  const rawPlanHint = [
-    input.planId,
-    input.packageType,
-    input.planName,
-    input.dataLimit,
+  const accountLevelHint = [
     input.packageName,
     input.configName,
-    input.remark
-  ].map((s) => String(s || "").toLowerCase()).join(" ");
-  let planId = "sim_100";
-  if (input.planId === "router_unlimited" || String(input.category || "").toUpperCase() === "ROUTER" || matchedPackage?.category === "ROUTER" || rawPlanHint.includes("router") || rawPlanHint.includes("fiber") || rawPlanHint.includes("slt")) {
-    planId = "router_unlimited";
-  } else if (input.planId === "sim_100" || rawPlanHint.includes("100gb") || rawPlanHint.includes("100 gb") || rawPlanHint.includes("sim_100")) {
-    planId = "sim_100";
-  } else if (input.planId === "sim_unlimited" || rawPlanHint.includes("unlimited") || rawPlanHint.includes("sim_unlimited")) {
-    planId = "sim_unlimited";
-  } else if (matchedPackage) {
-    planId = String(matchedPackage.category) === "ROUTER" ? "router_unlimited" : matchedPackage.packageType === "SIM Unlimited" ? "sim_unlimited" : "sim_100";
+    input.remark,
+    input.dataLimit
+  ].map((s) => String(s || "").trim()).filter(Boolean).join(" ");
+  const explicitCategory = normalizeExplicitVpnCategory(input.category);
+  const submittedPlanIdNorm = String(input.planId || "").trim().toLowerCase();
+  let category;
+  if (matchedPackage) {
+    category = matchedPackage.category === "ROUTER" ? "ROUTER" : "SIM";
+  } else if (hasRouterAccountHint(accountLevelHint)) {
+    category = "ROUTER";
+  } else if (hasFinite100GbHint(accountLevelHint)) {
+    category = "SIM";
+  } else if (explicitCategory) {
+    category = explicitCategory;
+  } else if (submittedPlanIdNorm === "router_unlimited" || hasRouterAccountHint([input.packageType, input.planName].map((s) => String(s || "")).join(" "))) {
+    category = "ROUTER";
+  } else {
+    category = "SIM";
   }
-  const category = planId === "router_unlimited" ? "ROUTER" : "SIM";
+  let planId;
+  if (category === "ROUTER") {
+    planId = "router_unlimited";
+  } else if (submittedPlanIdNorm === "sim_100") {
+    planId = "sim_100";
+  } else if (submittedPlanIdNorm === "sim_unlimited") {
+    planId = "sim_unlimited";
+  } else {
+    const nonRouterTierText = [input.packageType, input.planName, input.dataLimit].map((s) => String(s || "").trim()).filter((s) => s.length > 0 && !hasRouterAccountHint(s)).join(" ").toLowerCase();
+    if (hasFinite100GbHint(nonRouterTierText)) {
+      planId = "sim_100";
+    } else if (nonRouterTierText.includes("unlimited") || nonRouterTierText.includes("sim_unlimited")) {
+      planId = "sim_unlimited";
+    } else if (matchedPackage) {
+      planId = matchedPackage.packageType === "SIM Unlimited" ? "sim_unlimited" : "sim_100";
+    } else if (hasFinite100GbHint(accountLevelHint)) {
+      planId = "sim_100";
+    } else if (accountLevelHint.toLowerCase().includes("unlimited")) {
+      planId = "sim_unlimited";
+    } else {
+      planId = "sim_100";
+    }
+  }
   const packageType = planId === "router_unlimited" ? "Router Unlimited" : planId === "sim_unlimited" ? "SIM Unlimited" : "SIM 100GB";
   return {
     matchedPackage,
@@ -3804,6 +4363,32 @@ async function verifySpecialOfferCheckoutPrice(params) {
     plans: livePlans
   };
 }
+function parseOrderPaymentExtraJson(rawPaymentMethod) {
+  if (!rawPaymentMethod) return {};
+  if (typeof rawPaymentMethod === "object") return rawPaymentMethod;
+  const trimmed = String(rawPaymentMethod).trim();
+  if (!trimmed.startsWith("{")) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function resolvePackageTypeCategorySignal(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  if (!val) return null;
+  const hasRouter = hasRouterAccountHint(val) || val === "router_unlimited";
+  const hasSim = val.includes("sim") || val === "sim_100" || val === "sim_unlimited" || hasFinite100GbHint(val);
+  if (hasRouter && hasSim) {
+    throw new RenewalPackageCategoryConflictError(
+      `Conflicting package type category metadata "${raw}".`
+    );
+  }
+  if (hasRouter) return "ROUTER";
+  if (hasSim) return "SIM";
+  return null;
+}
 async function verifyRenewalCheckoutPrice(params) {
   const rawDuration = Number(params.durationMonths || 1);
   if (rawDuration !== 1 && rawDuration !== 3 && rawDuration !== 6) {
@@ -3816,58 +4401,219 @@ async function verifyRenewalCheckoutPrice(params) {
     params.customPlans ? Promise.resolve(params.customPlans) : getLivePlanPricing(true),
     params.customPackages ? Promise.resolve(params.customPackages) : getAllAvailablePackages(void 0, false)
   ]);
+  const submittedPlanIdRaw = String(params.planId || "").trim().toLowerCase();
+  let submittedPlanIdCategory = null;
+  if (submittedPlanIdRaw) {
+    if (submittedPlanIdRaw === "router_unlimited") {
+      submittedPlanIdCategory = "ROUTER";
+    } else if (submittedPlanIdRaw === "sim_100" || submittedPlanIdRaw === "sim_unlimited") {
+      submittedPlanIdCategory = "SIM";
+    } else {
+      throw new RenewalPackageCategoryConflictError(
+        `Unsupported or invalid renewal plan tier "${params.planId}".`
+      );
+    }
+  }
+  let submittedExplicitCategory = null;
+  if (params.category !== void 0 && params.category !== null && String(params.category).trim() !== "") {
+    submittedExplicitCategory = normalizeExplicitVpnCategory(params.category);
+    if (!submittedExplicitCategory) {
+      throw new RenewalPackageCategoryConflictError(
+        `Invalid renewal package category "${params.category}".`
+      );
+    }
+  }
+  const submittedPackageTypeCategory = resolvePackageTypeCategorySignal(params.packageType);
+  let submittedPlanNameTierCategory = null;
+  if (params.planName) {
+    const planNameStr = String(params.planName).trim();
+    const planNamePkg = resolveAuthoritativePackageCandidate(planNameStr, availablePackages);
+    const planNameTypeSig = resolvePackageTypeCategorySignal(planNameStr);
+    if (planNamePkg && planNameTypeSig && planNamePkg.category !== planNameTypeSig) {
+      throw new RenewalPackageCategoryConflictError(
+        `Conflicting package and tier metadata in renewal plan "${params.planName}".`
+      );
+    }
+    submittedPlanNameTierCategory = planNameTypeSig || planNamePkg?.category || null;
+  }
+  const submittedCanonicalPkg = resolveAuthoritativePackageCandidate(params.packageId, availablePackages) || resolveAuthoritativePackageCandidate(params.packageName, availablePackages) || null;
+  const submittedCategories = /* @__PURE__ */ new Set();
+  if (submittedPlanIdCategory) submittedCategories.add(submittedPlanIdCategory);
+  if (submittedExplicitCategory) submittedCategories.add(submittedExplicitCategory);
+  if (submittedPackageTypeCategory) submittedCategories.add(submittedPackageTypeCategory);
+  if (submittedPlanNameTierCategory) submittedCategories.add(submittedPlanNameTierCategory);
+  if (submittedCanonicalPkg) submittedCategories.add(submittedCanonicalPkg.category);
+  if (submittedCategories.size > 1) {
+    throw new RenewalPackageCategoryConflictError(
+      "Conflicting SIM and Router renewal package metadata submitted. Please refresh and select a compatible renewal tier."
+    );
+  }
+  let dbPackageId = null;
   let dbPackageName = null;
+  let dbConfigName = null;
+  let dbPackageType = null;
   let dbRemark = null;
   let dbDataLimit = null;
-  if ((params.vpnAccountUuid || params.vpnAccountId) && !params.customPackages) {
-    try {
-      const db = getDbClient2();
-      if (params.vpnAccountUuid) {
-        const [{ data: cfgRow }, { data: accRow }, { data: ordRow }] = await Promise.all([
-          db.from("vpn_configs").select("package_name, data_limit, order_id").eq("uuid", params.vpnAccountUuid).maybeSingle(),
-          db.from("vpn_accounts").select("remark, data_limit, order_id").eq("uuid", params.vpnAccountUuid).maybeSingle(),
-          db.from("orders").select("package_name, payment_method").eq("client_uuid", params.vpnAccountUuid).maybeSingle()
-        ]);
-        dbPackageName = cfgRow?.package_name || ordRow?.package_name || null;
-        dbRemark = accRow?.remark || null;
-        dbDataLimit = cfgRow?.data_limit || accRow?.data_limit || null;
-        if (!dbPackageName && (cfgRow?.order_id || accRow?.order_id)) {
-          const orderLookupId = cfgRow?.order_id || accRow?.order_id;
-          const { data: linkedOrder } = await db.from("orders").select("package_name").eq("id", orderLookupId).maybeSingle();
-          if (linkedOrder?.package_name) {
-            dbPackageName = linkedOrder.package_name;
-          }
+  let dbMatchedPkg = null;
+  let dbAuthoritativeCategory = null;
+  const requestedUuid = String(params.vpnAccountUuid || "").trim();
+  const requestedAccountId = String(params.vpnAccountId || "").trim();
+  if (requestedUuid || requestedAccountId) {
+    const db = params.dbClient || getDbClient2();
+    let accById = null;
+    if (requestedAccountId) {
+      const { data, error } = await db.from("vpn_accounts").select("id, user_id, order_id, email, remark, uuid, data_limit, total_bytes").eq("id", requestedAccountId).maybeSingle();
+      if (error) {
+        throw new Error("Unable to verify the selected VPN account record.");
+      }
+      accById = data || null;
+    }
+    const effectiveUuid = requestedUuid || String(accById?.uuid || "").trim();
+    let cfgRow = null;
+    let accByUuid = null;
+    let ordRow = null;
+    if (effectiveUuid) {
+      const [cfgRes, accUuidRes, ordRes] = await Promise.all([
+        db.from("vpn_configs").select("id, customer_uid, order_id, package_name, package_type, config_name, data_limit, uuid").eq("uuid", effectiveUuid).maybeSingle(),
+        db.from("vpn_accounts").select("id, user_id, order_id, email, remark, uuid, data_limit, total_bytes").eq("uuid", effectiveUuid).maybeSingle(),
+        db.from("orders").select("id, order_id, customer_id, email, package_name, template_id, client_uuid, payment_method").eq("client_uuid", effectiveUuid).maybeSingle()
+      ]);
+      if (cfgRes.error || accUuidRes.error || ordRes.error) {
+        throw new Error("Unable to verify the original VPN account package category.");
+      }
+      cfgRow = cfgRes.data || null;
+      accByUuid = accUuidRes.data || null;
+      ordRow = ordRes.data || null;
+    }
+    if (accById && accByUuid && String(accById.id) !== String(accByUuid.id)) {
+      throw new RenewalPackageCategoryConflictError(
+        "Selected VPN account ID and UUID do not refer to the same VPN account."
+      );
+    }
+    if (accById?.uuid && requestedUuid && String(accById.uuid).trim().toLowerCase() !== requestedUuid.toLowerCase()) {
+      throw new RenewalPackageCategoryConflictError(
+        "Selected VPN account UUID does not match the account record."
+      );
+    }
+    const accRow = accByUuid || accById;
+    let linkedOrder = null;
+    const orderLookupId = String(cfgRow?.order_id || accRow?.order_id || "").trim();
+    if (!ordRow && orderLookupId) {
+      const isUuidOrderId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        orderLookupId
+      );
+      if (isUuidOrderId) {
+        const { data, error } = await db.from("orders").select("id, order_id, customer_id, email, package_name, template_id, client_uuid, payment_method").eq("id", orderLookupId).maybeSingle();
+        if (error) {
+          throw new Error("Unable to verify the linked order package category.");
         }
-      } else if (params.vpnAccountId) {
-        const { data: accRow } = await db.from("vpn_accounts").select("uuid, remark, data_limit, order_id").eq("id", params.vpnAccountId).maybeSingle();
-        if (accRow) {
-          dbRemark = accRow.remark || null;
-          dbDataLimit = accRow.data_limit || null;
-          if (accRow.order_id) {
-            const { data: linkedOrder } = await db.from("orders").select("package_name").eq("id", accRow.order_id).maybeSingle();
-            if (linkedOrder?.package_name) {
-              dbPackageName = linkedOrder.package_name;
-            }
-          }
+        linkedOrder = data || null;
+      }
+      if (!linkedOrder) {
+        const { data, error } = await db.from("orders").select("id, order_id, customer_id, email, package_name, template_id, client_uuid, payment_method").eq("order_id", orderLookupId).maybeSingle();
+        if (error) {
+          throw new Error("Unable to verify the linked order package category.");
+        }
+        linkedOrder = data || null;
+      }
+    }
+    const effectiveOrder = ordRow || linkedOrder;
+    const orderExtra = parseOrderPaymentExtraJson(effectiveOrder?.payment_method);
+    const dbEvidenceCategories = /* @__PURE__ */ new Set();
+    const dbPackageCandidates = [
+      effectiveOrder?.template_id,
+      orderExtra?.packageId,
+      orderExtra?.package_id,
+      orderExtra?.templateId,
+      orderExtra?.template_id,
+      cfgRow?.package_name,
+      cfgRow?.config_name,
+      effectiveOrder?.package_name,
+      orderExtra?.packageName,
+      orderExtra?.package_name,
+      orderExtra?.plan,
+      accRow?.remark
+    ].map((s) => String(s || "").trim()).filter(Boolean);
+    for (const dbCand of dbPackageCandidates) {
+      const matched = resolveAuthoritativePackageCandidate(dbCand, availablePackages);
+      if (matched) {
+        dbEvidenceCategories.add(matched.category);
+        if (!dbMatchedPkg) {
+          dbMatchedPkg = matched;
         }
       }
-    } catch (_err) {
     }
+    const dbConfigTypeCat = resolvePackageTypeCategorySignal(cfgRow?.package_type);
+    if (dbConfigTypeCat) dbEvidenceCategories.add(dbConfigTypeCat);
+    const dbOrderExtraCat = normalizeExplicitVpnCategory(orderExtra?.category);
+    if (dbOrderExtraCat) dbEvidenceCategories.add(dbOrderExtraCat);
+    const dbOrderExtraTypeCat = resolvePackageTypeCategorySignal(orderExtra?.packageType);
+    if (dbOrderExtraTypeCat) dbEvidenceCategories.add(dbOrderExtraTypeCat);
+    dbDataLimit = cfgRow?.data_limit || accRow?.data_limit || null;
+    const dbTotalBytes = Number(accRow?.total_bytes || 0);
+    if (dbTotalBytes > 0 || hasFinite100GbHint(String(dbDataLimit || ""))) {
+      dbEvidenceCategories.add("SIM");
+    }
+    if (accRow?.remark && !resolveAuthoritativePackageCandidate(accRow.remark, availablePackages)) {
+      if (hasRouterAccountHint(accRow.remark)) {
+        dbEvidenceCategories.add("ROUTER");
+      } else if (hasFinite100GbHint(accRow.remark)) {
+        dbEvidenceCategories.add("SIM");
+      }
+    }
+    if (dbEvidenceCategories.size > 1) {
+      throw new RenewalPackageCategoryConflictError(
+        "Ambiguous or conflicting SIM/Router metadata on the existing VPN account. Cross-category renewal is blocked."
+      );
+    }
+    if (dbEvidenceCategories.size === 0) {
+      throw new RenewalPackageCategoryConflictError(
+        "Missing authoritative SIM/Router package category on the selected VPN account. Please contact support before renewing."
+      );
+    }
+    dbAuthoritativeCategory = Array.from(dbEvidenceCategories)[0];
+    dbPackageId = dbMatchedPkg?.id || effectiveOrder?.template_id || orderExtra?.packageId || orderExtra?.package_id || null;
+    dbPackageName = dbMatchedPkg?.name || cfgRow?.package_name || effectiveOrder?.package_name || orderExtra?.packageName || orderExtra?.package_name || orderExtra?.plan || null;
+    dbConfigName = cfgRow?.config_name || cfgRow?.package_name || null;
+    dbPackageType = cfgRow?.package_type || orderExtra?.packageType || null;
+    dbRemark = accRow?.remark || null;
+    for (const subCat of submittedCategories) {
+      if (subCat !== dbAuthoritativeCategory) {
+        throw new RenewalPackageCategoryConflictError(
+          dbAuthoritativeCategory === "SIM" ? "Incompatible renewal tier: SIM VPN accounts can only be renewed with SIM 100GB or SIM Unlimited tiers, not Router Unlimited." : "Incompatible renewal tier: Router VPN accounts can only be renewed with the Router Unlimited tier, not SIM tiers."
+        );
+      }
+    }
+  } else if (submittedCategories.size === 0) {
+    throw new RenewalPackageCategoryConflictError(
+      "Missing authoritative SIM/Router package category for renewal validation."
+    );
+  }
+  const effectiveAuthoritativeCategory = dbAuthoritativeCategory || submittedCanonicalPkg?.category || (submittedCategories.size === 1 ? Array.from(submittedCategories)[0] : null);
+  if (!effectiveAuthoritativeCategory) {
+    throw new RenewalPackageCategoryConflictError(
+      "Unable to determine a compatible SIM or Router renewal category."
+    );
   }
   const resolved = resolveVpnAccountPackage(
     {
-      packageId: params.packageId,
-      packageName: params.packageName || dbPackageName,
-      configName: params.configName || dbPackageName,
-      remark: params.remark || dbRemark,
-      dataLimit: params.dataLimit || dbDataLimit,
+      packageId: dbMatchedPkg?.id || dbPackageId || params.packageId,
+      packageName: dbMatchedPkg?.name || dbPackageName || params.packageName,
+      configName: dbConfigName || params.configName || dbPackageName,
+      remark: dbRemark || params.remark,
+      dataLimit: dbDataLimit || params.dataLimit,
       planId: params.planId,
       planName: params.planName,
-      category: params.category,
-      packageType: params.packageType
+      category: effectiveAuthoritativeCategory,
+      packageType: dbPackageType || params.packageType
     },
     availablePackages
   );
+  if (resolved.category !== effectiveAuthoritativeCategory) {
+    throw new RenewalPackageCategoryConflictError(
+      "Resolved renewal package category conflicts with the authoritative VPN account category."
+    );
+  }
   if (durationMonths === 1) {
     const { calculateVerifiedOrderPrice: calculateVerifiedOrderPrice2 } = await Promise.resolve().then(() => (init_discountService(), discountService_exports));
     const verified1Mo = await calculateVerifiedOrderPrice2({
@@ -3902,6 +4648,13 @@ async function verifyRenewalCheckoutPrice(params) {
   const allOffers = params.customOffers || await getAllSpecialOffers();
   const nowMs = Date.now();
   let targetOffer;
+  const offerMatchExtraIds = [
+    dbPackageId,
+    dbPackageName,
+    ...dbMatchedPkg ? [] : [params.packageId, params.packageName],
+    resolved.matchedPackage?.templateId,
+    ...resolved.matchedPackage?.aliases || []
+  ];
   if (params.offerId) {
     targetOffer = allOffers.find((o) => o.id === params.offerId);
     if (!targetOffer) {
@@ -3931,13 +4684,7 @@ async function verifyRenewalCheckoutPrice(params) {
         o,
         resolved.canonicalPackageId,
         resolved.canonicalPackageName,
-        [
-          params.packageId,
-          params.packageName,
-          dbPackageName,
-          resolved.matchedPackage?.templateId,
-          ...resolved.matchedPackage?.aliases || []
-        ],
+        offerMatchExtraIds,
         availablePackages
       )
     );
@@ -3953,13 +4700,7 @@ async function verifyRenewalCheckoutPrice(params) {
     targetOffer,
     resolved.canonicalPackageId,
     resolved.canonicalPackageName,
-    [
-      params.packageId,
-      params.packageName,
-      dbPackageName,
-      resolved.matchedPackage?.templateId,
-      ...resolved.matchedPackage?.aliases || []
-    ],
+    offerMatchExtraIds,
     availablePackages
   )) {
     throw new Error(
@@ -4000,7 +4741,7 @@ async function verifyRenewalCheckoutPrice(params) {
     plans: livePlans
   };
 }
-var DATA_DIR2, SPECIAL_OFFERS_FILE, SETTINGS_SPECIAL_OFFERS_ID;
+var DATA_DIR2, SPECIAL_OFFERS_FILE, SETTINGS_SPECIAL_OFFERS_ID, RenewalPackageCategoryConflictError;
 var init_specialOfferService = __esm({
   "src/api/services/specialOfferService.ts"() {
     "use strict";
@@ -4009,6 +4750,14 @@ var init_specialOfferService = __esm({
     DATA_DIR2 = path2.resolve(process.cwd(), "data");
     SPECIAL_OFFERS_FILE = path2.join(DATA_DIR2, "special_offers.json");
     SETTINGS_SPECIAL_OFFERS_ID = "special_offers_management";
+    RenewalPackageCategoryConflictError = class extends Error {
+      code = "CONFLICTING_PACKAGE_CATEGORY_METADATA";
+      statusCode = 400;
+      constructor(message) {
+        super(message);
+        this.name = "RenewalPackageCategoryConflictError";
+      }
+    };
   }
 });
 
@@ -4212,24 +4961,7 @@ function parsePaymentSlipReference(rawInput) {
   };
 }
 async function checkIsUserAdmin(userUid, _userEmail) {
-  if (!userUid) return false;
-  try {
-    const { data: profileData } = await supabase.from("profiles").select("role").eq("id", userUid).maybeSingle();
-    if (profileData?.role === "admin" || profileData?.role === "super_admin") {
-      return true;
-    }
-    const { data: roleData } = await supabase.from("user_roles").select("role").eq("user_id", userUid).maybeSingle();
-    if (roleData?.role === "admin" || roleData?.role === "super_admin") {
-      return true;
-    }
-    const { data: userData } = await supabase.from("users").select("role").or(`id.eq.${userUid},uid.eq.${userUid}`).maybeSingle();
-    if (userData?.role === "admin" || userData?.role === "super_admin") {
-      return true;
-    }
-  } catch (err) {
-    console.warn("[PaymentSlipService] Role check warning:", err);
-  }
-  return false;
+  return isUserAdminInDb(userUid);
 }
 async function canCustomerAccessSlip(parsed, userUid, userEmail) {
   const cleanEmail = String(userEmail || "").trim().toLowerCase();
@@ -4840,6 +5572,7 @@ var init_paymentSlipService = __esm({
   "src/api/services/paymentSlipService.ts"() {
     "use strict";
     init_supabase();
+    init_authMiddleware();
     PAYMENT_SLIPS_BUCKET = "payment-slips";
     FALLBACK_BUCKETS = ["payment-slips", "payment_slips"];
     ALLOWED_MIME_TYPES = [
@@ -5053,6 +5786,56 @@ function isPaymentSlipStoragePathOwnedByUser(params) {
   }
   return { valid: true };
 }
+async function verifyRenewTargetAccountOwnership(params) {
+  const { dbClient, uid, authEmail, requestedUuid, requestedAccountId } = params;
+  let verifiedTargetVpnAccount = null;
+  let accById = null;
+  let accByUuid = null;
+  if (requestedAccountId) {
+    const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("id", requestedAccountId).maybeSingle();
+    if (vAcc) accById = vAcc;
+  }
+  if (requestedUuid) {
+    const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("uuid", requestedUuid).maybeSingle();
+    if (vAcc) accByUuid = vAcc;
+  }
+  for (const candidateAcc of [accById, accByUuid].filter(Boolean)) {
+    const accOwnerUid = String(candidateAcc.user_id || "").trim();
+    const accOwnerEmail = String(candidateAcc.email || "").trim().toLowerCase();
+    const uidMatches = Boolean(accOwnerUid && accOwnerUid === uid);
+    const emailMatches = Boolean(!accOwnerUid && accOwnerEmail && accOwnerEmail === authEmail);
+    if (!uidMatches && !emailMatches && !(accOwnerEmail && accOwnerEmail === authEmail)) {
+      return { allowed: false, verifiedTargetVpnAccount: null };
+    }
+  }
+  verifiedTargetVpnAccount = accByUuid || accById || null;
+  const effectiveUuid = requestedUuid || String(verifiedTargetVpnAccount?.uuid || "").trim();
+  if (effectiveUuid) {
+    const [{ data: cfgRow }, { data: ordRow }] = await Promise.all([
+      dbClient.from("vpn_configs").select("id, customer_uid, order_id, uuid").eq("uuid", effectiveUuid).maybeSingle(),
+      dbClient.from("orders").select("id, customer_id, email, client_uuid").eq("client_uuid", effectiveUuid).maybeSingle()
+    ]);
+    if (cfgRow) {
+      const cfgOwnerUid = String(cfgRow.customer_uid || "").trim();
+      if (cfgOwnerUid && cfgOwnerUid !== uid) {
+        const ordOwnerEmail = String(ordRow?.email || "").trim().toLowerCase();
+        if (!(ordOwnerEmail && ordOwnerEmail === authEmail)) {
+          return { allowed: false, verifiedTargetVpnAccount: null };
+        }
+      }
+    }
+    if (ordRow) {
+      const ordOwnerUid = String(ordRow.customer_id || "").trim();
+      const ordOwnerEmail = String(ordRow.email || "").trim().toLowerCase();
+      const ordUidMatch = Boolean(ordOwnerUid && ordOwnerUid === uid);
+      const ordEmailMatch = Boolean(ordOwnerEmail && ordOwnerEmail === authEmail);
+      if (!ordUidMatch && !ordEmailMatch) {
+        return { allowed: false, verifiedTargetVpnAccount: null };
+      }
+    }
+  }
+  return { allowed: true, verifiedTargetVpnAccount };
+}
 var CANONICAL_QUOTA_METADATA_KEYS, isAutoActivateNewOrdersEnabled, getAutoActivateNewOrdersAllowlist, isUserAuthorizedForAutoActivateNewOrders, isAutoActivateRenewalsEnabled, getAutoActivateRenewalsAllowlist, isUserAuthorizedForAutoActivateRenewals, getSafeOrderSourceLabel, evaluateAutoActivationDebugContext, resolveAutoActivationSkipReason, logAutoActivationDebug, ALLOWED_SLIP_STORAGE_BUCKETS, ALLOWED_NEW_ORDER_SLIP_FOLDERS, validateRenewPrice, createRenewRequest, executeRenewalApproval, approveRenewRequest, executeRenewalRejection, rejectRenewRequest, createOrder, createOrderNotification, notifyOrderApprove, notifyOrderReject;
 var init_renewController = __esm({
   "src/api/controllers/renewController.ts"() {
@@ -5147,9 +5930,35 @@ var init_renewController = __esm({
     ALLOWED_NEW_ORDER_SLIP_FOLDERS = /* @__PURE__ */ new Set(["orders", "billing"]);
     validateRenewPrice = async (req, res) => {
       try {
+        const uid = String(req.user?.uid || "").trim();
+        const authEmail = String(req.user?.email || "").trim().toLowerCase();
+        if (!uid || !authEmail) {
+          res.status(401).json({ success: false, valid: false, error: "Unauthorized: Authentication required." });
+          return;
+        }
         const body = req.body || {};
         const durationMonths = Number(body.durationMonths || body.duration || 1);
         const expectedAmount = body.expectedAmount !== void 0 ? Number(body.expectedAmount) : void 0;
+        const dbClient = req.dbClient || supabaseAdmin || supabase;
+        const requestedUuid = String(body.vpnAccountUuid || body.uuid || "").trim();
+        const requestedAccountId = String(body.vpnAccountId || body.vpn_account_id || "").trim();
+        if (requestedUuid || requestedAccountId) {
+          const ownership = await verifyRenewTargetAccountOwnership({
+            dbClient,
+            uid,
+            authEmail,
+            requestedUuid,
+            requestedAccountId
+          });
+          if (!ownership.allowed) {
+            res.status(403).json({
+              success: false,
+              valid: false,
+              error: "Forbidden: You do not own the selected VPN account."
+            });
+            return;
+          }
+        }
         const verified = await verifyRenewalCheckoutPrice({
           durationMonths,
           offerId: body.offerId || body.offer_id || null,
@@ -5162,8 +5971,9 @@ var init_renewController = __esm({
           planName: body.planName || body.plan_name || body.plan || null,
           category: body.category || null,
           packageType: body.packageType || body.package_type || null,
-          vpnAccountUuid: body.vpnAccountUuid || body.uuid || null,
-          vpnAccountId: body.vpnAccountId || body.vpn_account_id || null
+          vpnAccountUuid: requestedUuid || null,
+          vpnAccountId: requestedAccountId || null,
+          dbClient
         });
         if (expectedAmount !== void 0 && Number.isFinite(expectedAmount) && Math.round(expectedAmount) !== verified.finalPrice) {
           res.status(400).json({
@@ -5184,6 +5994,7 @@ var init_renewController = __esm({
         console.warn("[RenewController] validateRenewPrice error:", error?.message || error);
         res.status(400).json({
           valid: false,
+          ...error?.code ? { code: error.code } : {},
           error: error?.message || "Failed to validate renewal price."
         });
       }
@@ -5232,26 +6043,22 @@ var init_renewController = __esm({
         const requestedUuid = String(data.uuid || data.vpnAccountUuid || "").trim();
         const requestedAccountId = String(data.vpn_account_id || data.vpnAccountId || "").trim();
         let verifiedTargetVpnAccount = null;
-        if (requestedAccountId) {
-          const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("id", requestedAccountId).maybeSingle();
-          if (vAcc) verifiedTargetVpnAccount = vAcc;
-        }
-        if (!verifiedTargetVpnAccount && requestedUuid) {
-          const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("uuid", requestedUuid).maybeSingle();
-          if (vAcc) verifiedTargetVpnAccount = vAcc;
-        }
-        if (verifiedTargetVpnAccount) {
-          const accOwnerUid = String(verifiedTargetVpnAccount.user_id || "").trim();
-          const accOwnerEmail = String(verifiedTargetVpnAccount.email || "").trim().toLowerCase();
-          const uidMatches = Boolean(accOwnerUid && accOwnerUid === uid);
-          const emailMatches = Boolean(!accOwnerUid && accOwnerEmail && accOwnerEmail === customerEmail);
-          if (!uidMatches && !emailMatches && !(accOwnerEmail && accOwnerEmail === customerEmail)) {
+        if (requestedUuid || requestedAccountId) {
+          const ownership = await verifyRenewTargetAccountOwnership({
+            dbClient,
+            uid,
+            authEmail: customerEmail,
+            requestedUuid,
+            requestedAccountId
+          });
+          if (!ownership.allowed) {
             res.status(403).json({
               success: false,
               error: "Forbidden: You do not own the selected VPN account."
             });
             return;
           }
+          verifiedTargetVpnAccount = ownership.verifiedTargetVpnAccount;
         }
         if (rawSlipUrl && !data.renewalId && !data.id) {
           const twoMinutesAgoIso = new Date(Date.now() - 2 * 60 * 1e3).toISOString();
@@ -5348,13 +6155,22 @@ var init_renewController = __esm({
           category: data.category || null,
           packageType: data.packageType || data.package_type || null,
           vpnAccountUuid: requestedUuid || null,
-          vpnAccountId: requestedAccountId || null
+          vpnAccountId: requestedAccountId || null,
+          dbClient
         });
         if (verified.category === "ROUTER" && submittedFiniteGb !== null) {
           res.status(400).json({
             success: false,
             code: "CONFLICTING_PACKAGE_CATEGORY_METADATA",
             error: "Router packages do not support the SIM 100GB tier."
+          });
+          return;
+        }
+        if (verified.category === "SIM" && String(data.planId || data.plan_id || "").trim().toLowerCase() === "router_unlimited") {
+          res.status(400).json({
+            success: false,
+            code: "CONFLICTING_PACKAGE_CATEGORY_METADATA",
+            error: "SIM VPN accounts cannot be renewed with the Router Unlimited tier."
           });
           return;
         }
@@ -5630,7 +6446,11 @@ var init_renewController = __esm({
         });
       } catch (error) {
         console.error("[RenewController] Error processing renewal request:", error?.message || error);
-        res.status(400).json({ error: error?.message || "Failed to process renewal request" });
+        res.status(400).json({
+          success: false,
+          ...error?.code ? { code: error.code } : {},
+          error: error?.message || "Failed to process renewal request"
+        });
       }
     };
     executeRenewalApproval = async (requestId, options) => {
@@ -8880,6 +9700,120 @@ Reason: ${safeErrorMessage}`,
 });
 
 // src/api/services/xuiService.ts
+var xuiService_exports = {};
+__export(xuiService_exports, {
+  MAX_CLIENT_TRAFFIC_MUTATION_STATE_ENTRIES: () => MAX_CLIENT_TRAFFIC_MUTATION_STATE_ENTRIES,
+  MAX_XUI_AUTH_SCOPE_ENTRIES: () => MAX_XUI_AUTH_SCOPE_ENTRIES,
+  MAX_XUI_PANEL_CAPABILITY_ENTRIES: () => MAX_XUI_PANEL_CAPABILITY_ENTRIES,
+  TRIAL_GRACE_PERIOD_MINUTES: () => TRIAL_GRACE_PERIOD_MINUTES,
+  TRIAL_GRACE_PERIOD_MS: () => TRIAL_GRACE_PERIOD_MS,
+  acquireCrossInstanceDeletionSyncLease: () => acquireCrossInstanceDeletionSyncLease,
+  acquireDiagnosticXuiAuthHeadersReadOnly: () => acquireDiagnosticXuiAuthHeadersReadOnly,
+  acquireDurableProvisioningOperationLock: () => acquireDurableProvisioningOperationLock,
+  addCalendarMonths: () => addCalendarMonths,
+  assertNoUnresolvedClientRenewalGrant: () => assertNoUnresolvedClientRenewalGrant,
+  assertRequestNotTimedOutBeforeExternalMutation: () => assertRequestNotTimedOutBeforeExternalMutation,
+  buildDurableLockFailureError: () => buildDurableLockFailureError,
+  buildVerifiedPreRenewalDbSnapshot: () => buildVerifiedPreRenewalDbSnapshot,
+  buildVlessLink: () => buildVlessLink,
+  cachedInbounds: () => cachedInbounds,
+  cachedInboundsPanelIdentity: () => cachedInboundsPanelIdentity,
+  calculateApprovedRenewalEntitlement: () => calculateApprovedRenewalEntitlement,
+  calculateOrderDurationAndExpiry: () => calculateOrderDurationAndExpiry,
+  canonicalizeXuiPanelUrl: () => canonicalizeXuiPanelUrl,
+  cleanupExpiredTrials: () => cleanupExpiredTrials,
+  computePanelIdentity: () => computePanelIdentity,
+  computeXuiCredentialScopeKey: () => computeXuiCredentialScopeKey,
+  confirmProvisionalRenewal: () => confirmProvisionalRenewal,
+  createDiagnosticIsolatedSessionState: () => createDiagnosticIsolatedSessionState,
+  disable3XUiClient: () => disable3XUiClient,
+  evaluateSnapshotMassAbsenceCircuitBreaker: () => evaluateSnapshotMassAbsenceCircuitBreaker,
+  fetchAllTableRowsByPrimaryKeyCursor: () => fetchAllTableRowsByPrimaryKeyCursor,
+  fetchReadOnlyDiagnosticInboundsList: () => fetchReadOnlyDiagnosticInboundsList,
+  fetchUncachedLiveInboundById: () => fetchUncachedLiveInboundById,
+  fetchUncachedLiveInboundsList: () => fetchUncachedLiveInboundsList,
+  finalizeDurableProvisioningOperationLock: () => finalizeDurableProvisioningOperationLock,
+  findProvisioningTemplate: () => findProvisioningTemplate,
+  formatClientRemark: () => formatClientRemark,
+  getCachedInbounds: () => getCachedInbounds,
+  getClientByEmail: () => getClientByEmail,
+  getClientExpiry: () => getClientExpiry,
+  getClientTrafficMutationState: () => getClientTrafficMutationState,
+  getCurrentPanelIdentity: () => getCurrentPanelIdentity,
+  getEffectiveMaxClientTrafficMutationStateEntries: () => getEffectiveMaxClientTrafficMutationStateEntries,
+  getEffectiveMaxXuiAuthScopeEntries: () => getEffectiveMaxXuiAuthScopeEntries,
+  getInbounds: () => getInbounds,
+  getInboundsSnapshotTimestamp: () => getInboundsSnapshotTimestamp,
+  getLiveInbound: () => getLiveInbound,
+  getMaskedXuiSettings: () => getMaskedXuiSettings,
+  getPanelDeletionSyncIntervalMs: () => getPanelDeletionSyncIntervalMs,
+  getPanelDeletionSyncMaxDeletesPerCycle: () => getPanelDeletionSyncMaxDeletesPerCycle,
+  getPanelDeletionSyncMaxMissingRatio: () => getPanelDeletionSyncMaxMissingRatio,
+  getScopeAuthGeneration: () => getScopeAuthGeneration,
+  getSubscriptionUriHelper: () => getSubscriptionUriHelper,
+  getSystemStatus: () => getSystemStatus,
+  getTrafficMutationEpochSnapshot: () => getTrafficMutationEpochSnapshot,
+  getTrafficUsage: () => getTrafficUsage,
+  getXuiAuthCacheStatsForTests: () => getXuiAuthCacheStatsForTests,
+  getXuiAuthHeaders: () => getXuiAuthHeaders,
+  getXuiAuthTimeoutMs: () => getXuiAuthTimeoutMs,
+  getXuiConfig: () => getXuiConfig,
+  getXuiFullListTimeoutMs: () => getXuiFullListTimeoutMs,
+  getXuiSingleInboundTimeoutMs: () => getXuiSingleInboundTimeoutMs,
+  invalidateInboundCache: () => invalidateInboundCache,
+  invalidateXuiAuthCache: () => invalidateXuiAuthCache,
+  invalidateXuiConfigCache: () => invalidateXuiConfigCache,
+  isAutoActivateNewOrdersFlagEnabled: () => isAutoActivateNewOrdersFlagEnabled,
+  isAutoActivateRenewalsFlagEnabled: () => isAutoActivateRenewalsFlagEnabled,
+  isCacheRefreshing: () => isCacheRefreshing,
+  isDefinitiveNonAppliedMutationError: () => isDefinitiveNonAppliedMutationError,
+  isHttp400Or422Error: () => isHttp400Or422Error,
+  isPanelDeletionSyncFlagEnabled: () => isPanelDeletionSyncFlagEnabled,
+  isPermissionOrAuthLockError: () => isPermissionOrAuthLockError,
+  isSafeToRestoreActiveStatus: () => isSafeToRestoreActiveStatus,
+  isSameTrustedPanelDestination: () => isSameTrustedPanelDestination,
+  lastInboundsCacheTime: () => lastInboundsCacheTime,
+  notifyClientTrafficInvalidated: () => notifyClientTrafficInvalidated,
+  parseExplicitRenewalQuotaSignal: () => parseExplicitRenewalQuotaSignal,
+  parseInboundSettingsClientsStrict: () => parseInboundSettingsClientsStrict,
+  parseVerifiedLiveTotalBytes: () => parseVerifiedLiveTotalBytes,
+  probeDirectLiveInboundReadOnly: () => probeDirectLiveInboundReadOnly,
+  provisionOrderClient: () => provisionOrderClient,
+  provisionProvisionalRenewal: () => provisionProvisionalRenewal,
+  registerClientTrafficCacheInvalidator: () => registerClientTrafficCacheInvalidator,
+  releaseCrossInstanceDeletionSyncLease: () => releaseCrossInstanceDeletionSyncLease,
+  renewCrossInstanceDeletionSyncLease: () => renewCrossInstanceDeletionSyncLease,
+  renewDurableProvisioningOperationLock: () => renewDurableProvisioningOperationLock,
+  requestApi: () => requestApi,
+  resetClientTraffic: () => resetClientTraffic,
+  resetPanelDeletionSyncSchedulerStateForTests: () => resetPanelDeletionSyncSchedulerStateForTests,
+  resetXuiServiceCachesForTests: () => resetXuiServiceCachesForTests,
+  resolveAuthoritativeRenewalQuota: () => resolveAuthoritativeRenewalQuota,
+  resolveBoundXuiConfigFromSettingsData: () => resolveBoundXuiConfigFromSettingsData,
+  resolveDiagnosticXuiConfigReadOnly: () => resolveDiagnosticXuiConfigReadOnly,
+  revokeProvisionalOrderClient: () => revokeProvisionalOrderClient,
+  revokeProvisionalRenewal: () => revokeProvisionalRenewal,
+  runBackgroundSync: () => runBackgroundSync,
+  sanitizeAutoRenewalBlockedReason: () => sanitizeAutoRenewalBlockedReason,
+  sanitizeLogMessage: () => sanitizeLogMessage,
+  sanitizeUrlForLog: () => sanitizeUrlForLog,
+  setCachedInbounds: () => setCachedInbounds,
+  setMaxClientTrafficMutationStateEntriesForTests: () => setMaxClientTrafficMutationStateEntriesForTests,
+  setMaxXuiAuthScopeEntriesForTests: () => setMaxXuiAuthScopeEntriesForTests,
+  startBackgroundSyncScheduler: () => startBackgroundSyncScheduler,
+  syncDeleted3XUiClients: () => syncDeleted3XUiClients,
+  testApiConnection: () => testApiConnection,
+  triggerBackgroundSyncIfNeeded: () => triggerBackgroundSyncIfNeeded,
+  triggerPanelDeletionSyncIfNeeded: () => triggerPanelDeletionSyncIfNeeded,
+  unregisterClientTrafficCacheInvalidator: () => unregisterClientTrafficCacheInvalidator,
+  updateClientExpiry: () => updateClientExpiry,
+  validateXuiPanelUrl: () => validateXuiPanelUrl,
+  verifyAndMarkClientDeletedIfConfirmed: () => verifyAndMarkClientDeletedIfConfirmed,
+  verifyCrossInstanceDeletionSyncLeaseOwnership: () => verifyCrossInstanceDeletionSyncLeaseOwnership,
+  verifyRecordPanelIdentity: () => verifyRecordPanelIdentity,
+  withClientMutationLock: () => withClientMutationLock,
+  withInboundWriteLock: () => withInboundWriteLock
+});
 import axios from "axios";
 import crypto5 from "crypto";
 import https from "https";
@@ -11856,7 +12790,7 @@ async function executeReadOnlyDiagnosticPanelGet(params) {
     };
   }
 }
-var TRIAL_GRACE_PERIOD_MINUTES, TRIAL_GRACE_PERIOD_MS, cachedInbounds, cachedInboundsPanelIdentity, lastInboundsCacheTime, isCacheRefreshing, inboundsCacheGeneration, lastFailedInboundsAt, FAILED_INBOUNDS_COOLDOWN_MS, inboundsInFlight, getInboundsSnapshotTimestamp, getXuiAuthTimeoutMs, getXuiSingleInboundTimeoutMs, getXuiFullListTimeoutMs, cachedXuiConfig, xuiConfigGeneration, xuiConfigInFlight, XUI_CONFIG_TTL_MS, MAX_XUI_AUTH_SCOPE_ENTRIES, MAX_XUI_PANEL_CAPABILITY_ENTRIES, MAX_CLIENT_TRAFFIC_MUTATION_STATE_ENTRIES, maxXuiAuthScopeEntriesOverride, maxClientTrafficMutationStateEntriesOverride, getEffectiveMaxXuiAuthScopeEntries, getEffectiveMaxClientTrafficMutationStateEntries, setBoundedMapEntry, cachedXuiAuthByScope, xuiAuthGenerationByScope, globalXuiAuthEpoch, minValidAuthGenerationFloor, nextMonotonicAuthGeneration, xuiAuthInFlight, rememberedLoginEndpointByPanel, confirmedUnsupportedCsrfByPanel, XUI_AUTH_TTL_MS, setScopeAuthGenerationEntry, getScopeAuthGeneration, ensureScopeAuthGeneration, bumpScopeAuthGeneration, clientTrafficMutationStateByUuid, globalTrafficMutationEpoch, maxEvictedTrafficMutationEpoch, clientTrafficInvalidationListeners, getClientTrafficMutationState, getTrafficMutationEpochSnapshot, registerClientTrafficCacheInvalidator, unregisterClientTrafficCacheInvalidator, notifyClientTrafficInvalidated, invalidateXuiConfigCache, invalidateXuiAuthCache, validateXuiPanelUrl, computePanelIdentity, getCurrentPanelIdentity, getXuiConfig, getMaskedXuiSettings, parseUrl, getApiEndpointUrl, logAxiosError, allowInsecureTls, sharedHttpsAgent, createAxiosInstance, computeXuiCredentialScopeKey, getXuiAuthHeaders, requestApi, testApiConnection, getInbounds, LIVE_INBOUND_CACHE_TTL_MS, liveInboundCache, liveInboundInFlight, liveInboundCacheGeneration, invalidateInboundCache, getLiveInbound, getClientByEmail, getSystemStatus, getClientExpiry, addCalendarMonths, updateClientExpiry, findProvisioningTemplate, formatClientRemark, buildVlessLink, activeProvisionings, inboundProcessQueues, clientProcessQueues, DEFAULT_LOCK_LEASE_SECONDS, INBOUND_LOCK_LEASE_SECONDS, isAutoActivateNewOrdersFlagEnabled, isAutoActivateRenewalsFlagEnabled, isPanelDeletionSyncFlagEnabled, getPanelDeletionSyncIntervalMs, getPanelDeletionSyncMaxDeletesPerCycle, getPanelDeletionSyncMaxMissingRatio, isMissingSchemaOrRpcError, isTransientLockReleaseError, provisionOrderClient, revokeProvisionalOrderClient, disable3XUiClient, lastCleanupTime, cleanupExpiredTrials, setCachedInbounds, getCachedInbounds, isSyncInProgress, lastSyncAt, isPanelDeletionSyncInProgress, lastPanelDeletionSyncAt, PANEL_DELETION_SYNC_LEASE_KEY, PANEL_DELETION_SYNC_INSTANCE_ID, applySettingsLeaseCasFilters, acquireCrossInstanceDeletionSyncLease, renewCrossInstanceDeletionSyncLease, verifyCrossInstanceDeletionSyncLeaseOwnership, releaseCrossInstanceDeletionSyncLease, triggerPanelDeletionSyncIfNeeded, triggerBackgroundSyncIfNeeded, startBackgroundSyncScheduler, runBackgroundSync, parseInboundSettingsClientsStrict, fetchUncachedLiveInboundsList, verifyRecordPanelIdentity, fetchAllTableRowsByPrimaryKeyCursor, evaluateSnapshotMassAbsenceCircuitBreaker, loadConfiguredXuiServers, recordDeduplicatedSyncAuditLog, isDefinitivePreCommitDeletionRpcError, isAmbiguousDeletionRpcError, runWithStrictTimeout, reconcileClientPanelDeletionState, verifyAndMarkClientDeletedIfConfirmed, isSafeToRestoreActiveStatus, syncDeleted3XUiClients, resetClientTraffic, createDiagnosticIsolatedSessionState, resolveDiagnosticXuiConfigReadOnly, acquireDiagnosticXuiAuthHeadersReadOnly, fetchReadOnlyDiagnosticInboundsList, probeDirectLiveInboundReadOnly;
+var TRIAL_GRACE_PERIOD_MINUTES, TRIAL_GRACE_PERIOD_MS, cachedInbounds, cachedInboundsPanelIdentity, lastInboundsCacheTime, isCacheRefreshing, inboundsCacheGeneration, lastFailedInboundsAt, FAILED_INBOUNDS_COOLDOWN_MS, inboundsInFlight, getInboundsSnapshotTimestamp, getXuiAuthTimeoutMs, getXuiSingleInboundTimeoutMs, getXuiFullListTimeoutMs, cachedXuiConfig, xuiConfigGeneration, xuiConfigInFlight, XUI_CONFIG_TTL_MS, MAX_XUI_AUTH_SCOPE_ENTRIES, MAX_XUI_PANEL_CAPABILITY_ENTRIES, MAX_CLIENT_TRAFFIC_MUTATION_STATE_ENTRIES, maxXuiAuthScopeEntriesOverride, maxClientTrafficMutationStateEntriesOverride, getEffectiveMaxXuiAuthScopeEntries, setMaxXuiAuthScopeEntriesForTests, getEffectiveMaxClientTrafficMutationStateEntries, setMaxClientTrafficMutationStateEntriesForTests, setBoundedMapEntry, cachedXuiAuthByScope, xuiAuthGenerationByScope, globalXuiAuthEpoch, minValidAuthGenerationFloor, nextMonotonicAuthGeneration, xuiAuthInFlight, rememberedLoginEndpointByPanel, confirmedUnsupportedCsrfByPanel, XUI_AUTH_TTL_MS, setScopeAuthGenerationEntry, getScopeAuthGeneration, ensureScopeAuthGeneration, bumpScopeAuthGeneration, clientTrafficMutationStateByUuid, globalTrafficMutationEpoch, maxEvictedTrafficMutationEpoch, clientTrafficInvalidationListeners, getClientTrafficMutationState, getTrafficMutationEpochSnapshot, registerClientTrafficCacheInvalidator, unregisterClientTrafficCacheInvalidator, notifyClientTrafficInvalidated, getXuiAuthCacheStatsForTests, invalidateXuiConfigCache, invalidateXuiAuthCache, resetXuiServiceCachesForTests, validateXuiPanelUrl, computePanelIdentity, canonicalizeXuiPanelUrl, isSameTrustedPanelDestination, sanitizeUrlForLog, sanitizeLogMessage, resolveBoundXuiConfigFromSettingsData, getCurrentPanelIdentity, getXuiConfig, getMaskedXuiSettings, parseUrl, getApiEndpointUrl, logAxiosError, allowInsecureTls, sharedHttpsAgent, createAxiosInstance, computeXuiCredentialScopeKey, getXuiAuthHeaders, requestApi, testApiConnection, getInbounds, LIVE_INBOUND_CACHE_TTL_MS, liveInboundCache, liveInboundInFlight, liveInboundCacheGeneration, invalidateInboundCache, getLiveInbound, getClientByEmail, getSystemStatus, getTrafficUsage, getSubscriptionUriHelper, getClientExpiry, addCalendarMonths, updateClientExpiry, findProvisioningTemplate, formatClientRemark, buildVlessLink, activeProvisionings, inboundProcessQueues, clientProcessQueues, DEFAULT_LOCK_LEASE_SECONDS, INBOUND_LOCK_LEASE_SECONDS, isAutoActivateNewOrdersFlagEnabled, isAutoActivateRenewalsFlagEnabled, isPanelDeletionSyncFlagEnabled, getPanelDeletionSyncIntervalMs, getPanelDeletionSyncMaxDeletesPerCycle, getPanelDeletionSyncMaxMissingRatio, isMissingSchemaOrRpcError, isTransientLockReleaseError, provisionOrderClient, revokeProvisionalOrderClient, disable3XUiClient, lastCleanupTime, cleanupExpiredTrials, setCachedInbounds, getCachedInbounds, isSyncInProgress, lastSyncAt, isPanelDeletionSyncInProgress, lastPanelDeletionSyncAt, PANEL_DELETION_SYNC_LEASE_KEY, PANEL_DELETION_SYNC_INSTANCE_ID, resetPanelDeletionSyncSchedulerStateForTests, applySettingsLeaseCasFilters, acquireCrossInstanceDeletionSyncLease, renewCrossInstanceDeletionSyncLease, verifyCrossInstanceDeletionSyncLeaseOwnership, releaseCrossInstanceDeletionSyncLease, triggerPanelDeletionSyncIfNeeded, triggerBackgroundSyncIfNeeded, startBackgroundSyncScheduler, runBackgroundSync, parseInboundSettingsClientsStrict, fetchUncachedLiveInboundById, fetchUncachedLiveInboundsList, verifyRecordPanelIdentity, fetchAllTableRowsByPrimaryKeyCursor, evaluateSnapshotMassAbsenceCircuitBreaker, loadConfiguredXuiServers, recordDeduplicatedSyncAuditLog, isDefinitivePreCommitDeletionRpcError, isAmbiguousDeletionRpcError, runWithStrictTimeout, reconcileClientPanelDeletionState, verifyAndMarkClientDeletedIfConfirmed, isSafeToRestoreActiveStatus, syncDeleted3XUiClients, resetClientTraffic, createDiagnosticIsolatedSessionState, resolveDiagnosticXuiConfigReadOnly, acquireDiagnosticXuiAuthHeadersReadOnly, fetchReadOnlyDiagnosticInboundsList, probeDirectLiveInboundReadOnly;
 var init_xuiService = __esm({
   "src/api/services/xuiService.ts"() {
     "use strict";
@@ -11901,7 +12835,23 @@ var init_xuiService = __esm({
     maxXuiAuthScopeEntriesOverride = null;
     maxClientTrafficMutationStateEntriesOverride = null;
     getEffectiveMaxXuiAuthScopeEntries = () => maxXuiAuthScopeEntriesOverride !== null && maxXuiAuthScopeEntriesOverride > 0 ? maxXuiAuthScopeEntriesOverride : MAX_XUI_AUTH_SCOPE_ENTRIES;
+    setMaxXuiAuthScopeEntriesForTests = (maxEntries) => {
+      if (maxEntries === void 0 || maxEntries === null) {
+        maxXuiAuthScopeEntriesOverride = null;
+        return;
+      }
+      const n = Math.floor(Number(maxEntries));
+      maxXuiAuthScopeEntriesOverride = Number.isFinite(n) && n > 0 ? n : null;
+    };
     getEffectiveMaxClientTrafficMutationStateEntries = () => maxClientTrafficMutationStateEntriesOverride !== null && maxClientTrafficMutationStateEntriesOverride > 0 ? maxClientTrafficMutationStateEntriesOverride : MAX_CLIENT_TRAFFIC_MUTATION_STATE_ENTRIES;
+    setMaxClientTrafficMutationStateEntriesForTests = (maxEntries) => {
+      if (maxEntries === void 0 || maxEntries === null) {
+        maxClientTrafficMutationStateEntriesOverride = null;
+        return;
+      }
+      const n = Math.floor(Number(maxEntries));
+      maxClientTrafficMutationStateEntriesOverride = Number.isFinite(n) && n > 0 ? n : null;
+    };
     setBoundedMapEntry = (map, key, value, maxEntries, onEvict) => {
       if (map.has(key)) {
         map.delete(key);
@@ -12048,6 +12998,14 @@ var init_xuiService = __esm({
       }
       return { ...next };
     };
+    getXuiAuthCacheStatsForTests = () => ({
+      cachedScopes: Array.from(cachedXuiAuthByScope.keys()),
+      inFlightScopes: Array.from(xuiAuthInFlight.keys()),
+      generationsByScope: Object.fromEntries(xuiAuthGenerationByScope.entries()),
+      minValidAuthGenerationFloor,
+      rememberedLoginEndpointsSize: rememberedLoginEndpointByPanel.size,
+      confirmedUnsupportedCsrfSize: confirmedUnsupportedCsrfByPanel.size
+    });
     invalidateXuiConfigCache = () => {
       xuiConfigGeneration += 1;
       globalXuiAuthEpoch = Math.max(globalXuiAuthEpoch + 1, minValidAuthGenerationFloor + 1, nextMonotonicAuthGeneration);
@@ -12103,6 +13061,33 @@ var init_xuiService = __esm({
       xuiAuthInFlight.delete(scopeKey);
       return nextGen;
     };
+    resetXuiServiceCachesForTests = () => {
+      maxXuiAuthScopeEntriesOverride = null;
+      maxClientTrafficMutationStateEntriesOverride = null;
+      invalidateXuiConfigCache();
+      xuiAuthGenerationByScope.clear();
+      globalXuiAuthEpoch = 0;
+      minValidAuthGenerationFloor = 0;
+      nextMonotonicAuthGeneration = 1;
+      clientTrafficMutationStateByUuid.clear();
+      globalTrafficMutationEpoch = 0;
+      maxEvictedTrafficMutationEpoch = 0;
+      for (const listener of clientTrafficInvalidationListeners) {
+        try {
+          listener("", "clear", { seq: 0, lastResetAtMs: 0, deletedAtMs: 0, epoch: 0, present: false });
+        } catch {
+        }
+      }
+      cachedInbounds = [];
+      cachedInboundsPanelIdentity = "";
+      liveInboundCache.clear();
+      liveInboundInFlight.clear();
+      liveInboundCacheGeneration += 1;
+      isSyncInProgress = false;
+      lastSyncAt = 0;
+      isPanelDeletionSyncInProgress = false;
+      lastPanelDeletionSyncAt = 0;
+    };
     validateXuiPanelUrl = (urlStr) => {
       const trimmed = String(urlStr || "").trim();
       if (!trimmed) {
@@ -12116,6 +13101,12 @@ var init_xuiService = __esm({
       }
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
         throw new Error("3X-UI Panel URL must use http:// or https://.");
+      }
+      if (parsed.username || parsed.password) {
+        throw new Error("3X-UI Panel URL cannot contain embedded credentials.");
+      }
+      if (parsed.search || parsed.hash) {
+        throw new Error("3X-UI Panel URL cannot contain query parameters or fragments.");
       }
       const host = parsed.hostname.toLowerCase();
       const isMetadataOrLoopback = host === "localhost" || host === "::1" || host === "[::1]" || host === "0.0.0.0" || host.startsWith("127.") || host.startsWith("169.254.") || host === "metadata.google.internal" || host.endsWith(".internal");
@@ -12144,44 +13135,137 @@ var init_xuiService = __esm({
       const hash = crypto5.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
       return `panel:${hash}`;
     };
+    canonicalizeXuiPanelUrl = (urlStr) => {
+      const trimmed = String(urlStr || "").trim();
+      if (!trimmed) return "";
+      let parsed;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        return "";
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+      const protocol = parsed.protocol.toLowerCase();
+      const hostname = parsed.hostname.toLowerCase();
+      const port = parsed.port || (protocol === "https:" ? "443" : "80");
+      let basePath = parsed.pathname.replace(/\/+$/, "");
+      if (basePath.endsWith("/panel")) {
+        basePath = basePath.slice(0, -6);
+      }
+      return `${protocol}//${hostname}:${port}${basePath}`;
+    };
+    isSameTrustedPanelDestination = (candidateUrl, trustedUrl) => {
+      const canonCandidate = canonicalizeXuiPanelUrl(candidateUrl);
+      const canonTrusted = canonicalizeXuiPanelUrl(trustedUrl);
+      if (!canonCandidate || !canonTrusted) return false;
+      const idCandidate = computePanelIdentity(candidateUrl);
+      const idTrusted = computePanelIdentity(trustedUrl);
+      return Boolean(
+        idCandidate && idTrusted && canonCandidate === canonTrusted && idCandidate === idTrusted
+      );
+    };
+    sanitizeUrlForLog = (rawUrl) => {
+      const str = String(rawUrl || "").trim();
+      if (!str) return "[empty-url]";
+      if (str.startsWith("/")) {
+        return str.split("?")[0].split("#")[0] || "/";
+      }
+      try {
+        const parsed = new URL(str);
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+      } catch {
+        return str.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/g, "$1[REDACTED]@").split("?")[0].split("#")[0];
+      }
+    };
+    sanitizeLogMessage = (input, extraSecrets = []) => {
+      let text = String(input ?? "").trim();
+      if (!text) return "Unknown error";
+      for (const secret of extraSecrets) {
+        const s = String(secret || "").trim();
+        if (s && s.length >= 3) {
+          text = text.split(s).join("[REDACTED]");
+        }
+      }
+      text = text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/g, "$1[REDACTED]@").replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, "$1?[REDACTED]").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/((?:set-)?cookie|authorization|x-csrf-token)\s*[:=]\s*[^;\r\n]+/gi, "$1=[REDACTED]").replace(/((?:password|passwd|apitoken|api_token|secret|token)\s*[:=]\s*)([^\s&;,]+)/gi, "$1[REDACTED]");
+      return text.slice(0, 500);
+    };
+    resolveBoundXuiConfigFromSettingsData = (data) => {
+      const dbPanelUrl = String(data?.panelUrl || "").trim();
+      const dbUsername = String(data?.username || "").trim();
+      const dbSecret = String(data?.password || data?.apiToken || "").trim();
+      const dbApiToken = String(data?.apiToken || dbSecret).trim();
+      if (dbSecret && !dbPanelUrl) {
+        return {
+          ok: false,
+          error: "3X-UI stored credentials have no bound panel URL (missing destination provenance)."
+        };
+      }
+      if (dbPanelUrl) {
+        return {
+          ok: true,
+          config: {
+            panelUrl: dbPanelUrl,
+            username: dbUsername || "admin",
+            password: dbSecret,
+            apiToken: dbApiToken,
+            panelName: String(data?.panelName || "Primary Node")
+          }
+        };
+      }
+      const envPanelUrl = String(process.env.XUI_PANEL_URL || "").trim();
+      const envUsername = String(process.env.XUI_USERNAME || "admin").trim();
+      const envPassword = String(process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN || "").trim();
+      const envApiToken = String(process.env.XUI_API_TOKEN || envPassword).trim();
+      if (!envPanelUrl) {
+        return { ok: false, error: "3X-UI settings not configured" };
+      }
+      return {
+        ok: true,
+        config: {
+          panelUrl: envPanelUrl,
+          username: envUsername,
+          password: envPassword,
+          apiToken: envApiToken,
+          panelName: String(data?.panelName || "Primary Node")
+        }
+      };
+    };
     getCurrentPanelIdentity = async (forceRefresh = false) => {
       const cfg = await getXuiConfig(forceRefresh);
       return computePanelIdentity(cfg.panelUrl);
     };
-    getXuiConfig = async (forceRefresh = false) => {
+    getXuiConfig = async (forceRefresh = false, options) => {
       const now = Date.now();
-      if (!forceRefresh && cachedXuiConfig && cachedXuiConfig.expiresAt > now) {
+      const useCustomDb = Boolean(options?.dbClient);
+      if (!useCustomDb && !forceRefresh && cachedXuiConfig && cachedXuiConfig.expiresAt > now) {
         return cachedXuiConfig.config;
       }
-      if (!forceRefresh && xuiConfigInFlight && xuiConfigInFlight.generation === xuiConfigGeneration) {
+      if (!useCustomDb && !forceRefresh && xuiConfigInFlight && xuiConfigInFlight.generation === xuiConfigGeneration) {
         return xuiConfigInFlight.promise;
       }
       const capturedGeneration = xuiConfigGeneration;
       const fetchPromise = (async () => {
-        const db = supabaseAdmin || supabase;
-        const { data: doc } = await db.from("settings").select("*").eq("id", "xui").maybeSingle();
-        const data = doc && typeof doc.data === "object" ? doc.data : {};
-        const panelUrl = String(data.panelUrl || process.env.XUI_PANEL_URL || "").trim();
-        const username = String(data.username || process.env.XUI_USERNAME || "admin").trim();
-        const password = String(
-          data.password || data.apiToken || process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN || ""
-        ).trim();
-        const apiToken = String(data.apiToken || process.env.XUI_API_TOKEN || password).trim();
-        if (!panelUrl) {
-          throw new Error("3X-UI settings not configured");
+        const db = options?.dbClient || supabaseAdmin;
+        if (!isServiceRoleClientAvailable(db)) {
+          throw new Error("3X-UI settings storage client is unavailable");
         }
-        const config = {
-          panelUrl,
-          username,
-          password,
-          apiToken,
-          panelName: String(data.panelName || "Primary Node")
-        };
-        if (capturedGeneration === xuiConfigGeneration) {
-          cachedXuiConfig = { config, expiresAt: Date.now() + XUI_CONFIG_TTL_MS };
+        const { data: doc, error } = await db.from("settings").select("*").eq("id", "xui").maybeSingle();
+        if (error) {
+          throw new Error("Failed to load 3X-UI settings from database");
         }
-        return config;
+        const data = doc && typeof doc.data === "object" && doc.data !== null ? doc.data : {};
+        const resolved = resolveBoundXuiConfigFromSettingsData(data);
+        if (resolved.ok === false) {
+          throw new Error(resolved.error);
+        }
+        if (!useCustomDb && capturedGeneration === xuiConfigGeneration) {
+          cachedXuiConfig = { config: resolved.config, expiresAt: Date.now() + XUI_CONFIG_TTL_MS };
+        }
+        return resolved.config;
       })();
+      if (useCustomDb) {
+        return fetchPromise;
+      }
       xuiConfigInFlight = { generation: capturedGeneration, promise: fetchPromise };
       try {
         return await fetchPromise;
@@ -12191,20 +13275,36 @@ var init_xuiService = __esm({
         }
       }
     };
-    getMaskedXuiSettings = async () => {
-      const db = supabaseAdmin || supabase;
+    getMaskedXuiSettings = async (options) => {
+      const db = options?.dbClient || supabaseAdmin;
+      if (!isServiceRoleClientAvailable(db)) {
+        return {
+          panelUrl: "",
+          username: "",
+          panelName: "Primary Node",
+          hasPassword: false,
+          status: "disconnected",
+          lastSync: null
+        };
+      }
       const { data: doc } = await db.from("settings").select("*").eq("id", "xui").maybeSingle();
-      const data = doc && typeof doc.data === "object" ? doc.data : {};
-      const panelUrl = String(data.panelUrl || process.env.XUI_PANEL_URL || "").trim();
-      const username = String(data.username || process.env.XUI_USERNAME || "").trim();
-      const hasPassword = Boolean(
-        data.password || data.apiToken || process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN
-      );
+      const data = doc && typeof doc.data === "object" && doc.data !== null ? doc.data : {};
+      const resolved = resolveBoundXuiConfigFromSettingsData(data);
+      if (!resolved.ok) {
+        return {
+          panelUrl: "",
+          username: String(data.username || "").trim(),
+          panelName: String(data.panelName || "Primary Node"),
+          hasPassword: false,
+          status: "disconnected",
+          lastSync: data.lastSync || null
+        };
+      }
       return {
-        panelUrl,
-        username,
-        panelName: String(data.panelName || "Primary Node"),
-        hasPassword,
+        panelUrl: resolved.config.panelUrl,
+        username: resolved.config.username || "",
+        panelName: resolved.config.panelName || "Primary Node",
+        hasPassword: Boolean(resolved.config.password || resolved.config.apiToken),
         status: data.status === "connected" ? "connected" : "disconnected",
         lastSync: data.lastSync || null
       };
@@ -12240,15 +13340,16 @@ var init_xuiService = __esm({
         fullUrl: `${baseUrl}${fullPath}`
       };
     };
-    logAxiosError = (error) => {
+    logAxiosError = (error, extraSecrets = []) => {
+      const rawUrl = error?.config?.url ? error.config.baseURL && !String(error.config.url).startsWith("http") ? String(error.config.baseURL) + String(error.config.url) : String(error.config.url) : "";
       console.error("=== 3X-UI ERROR ===");
-      console.error(`Message: ${error.message}`);
-      console.error(`Code: ${error.code}`);
-      console.error(`Full request URL: ${error.config?.url ? error.config.baseURL && !error.config.url.startsWith("http") ? error.config.baseURL + error.config.url : error.config.url : "N/A"}`);
-      console.error(`HTTP method: ${error.config?.method?.toUpperCase() || "UNKNOWN"}`);
-      console.error(`Endpoint path: ${error.config?.url || "N/A"}`);
-      if (error.response) {
-        console.error(`HTTP status: ${error.response?.status} ${error.response?.statusText || ""}`);
+      console.error(`Message: ${sanitizeLogMessage(error?.message, extraSecrets)}`);
+      console.error(`Code: ${sanitizeLogMessage(error?.code || "UNKNOWN", extraSecrets)}`);
+      console.error(`Target URL: ${rawUrl ? sanitizeUrlForLog(rawUrl) : "N/A"}`);
+      console.error(`HTTP method: ${String(error?.config?.method || "UNKNOWN").toUpperCase()}`);
+      console.error(`Endpoint path: ${error?.config?.url ? sanitizeUrlForLog(error.config.url) : "N/A"}`);
+      if (error?.response) {
+        console.error(`HTTP status: ${error.response?.status} ${sanitizeLogMessage(error.response?.statusText || "", extraSecrets)}`);
       } else {
         console.error("No HTTP response received from 3X-UI");
       }
@@ -12266,6 +13367,7 @@ var init_xuiService = __esm({
         baseURL: baseUrl,
         timeout: timeoutMs,
         httpsAgent: sharedHttpsAgent,
+        maxRedirects: 0,
         validateStatus: (status) => status < 500
       });
     };
@@ -12346,10 +13448,17 @@ var init_xuiService = __esm({
               ...headers,
               "Content-Type": "application/x-www-form-urlencoded"
             };
-            const res = authOptions?.loginPostFn ? await authOptions.loginPostFn(fullPath, body, reqHeaders, attemptTimeoutMs) : await client.post(fullPath, body, { headers: reqHeaders, timeout: attemptTimeoutMs });
+            const res = authOptions?.loginPostFn ? await authOptions.loginPostFn(fullPath, body, reqHeaders, attemptTimeoutMs) : await client.post(fullPath, body, { headers: reqHeaders, timeout: attemptTimeoutMs, maxRedirects: 0 });
+            const redirectLoc = String(res.headers?.["location"] || res.headers?.["Location"] || "").trim();
+            const isSafeSameOriginRedirect = res.status < 300 || !redirectLoc || redirectLoc.startsWith("/") && !redirectLoc.startsWith("//") || isSameTrustedPanelDestination(redirectLoc, config.panelUrl);
+            if (res.status >= 300 && res.status < 400 && !isSafeSameOriginRedirect) {
+              const redirectErr = new Error("3X-UI login rejected unsafe cross-origin HTTP redirect.");
+              redirectErr.fatalRedirectError = true;
+              throw redirectErr;
+            }
             const setCookie = res.headers?.["set-cookie"];
             const loginPayloadOk = !res.data || res.data.success !== false;
-            if (res.status >= 200 && res.status < 400 && loginPayloadOk && setCookie && Array.isArray(setCookie) && setCookie.length > 0) {
+            if (res.status >= 200 && res.status < 400 && isSafeSameOriginRedirect && loginPayloadOk && setCookie && Array.isArray(setCookie) && setCookie.length > 0) {
               cookieHeader = setCookie.map((c) => c.split(";")[0]).join("; ");
               if (xuiAuthGenerationByScope.get(scopeKey) === capturedGeneration && capturedGeneration >= globalXuiAuthEpoch) {
                 setBoundedMapEntry(
@@ -12359,10 +13468,13 @@ var init_xuiService = __esm({
                   MAX_XUI_PANEL_CAPABILITY_ENTRIES
                 );
               }
-              console.log(`[xuiService] Successfully authenticated via ${fullPath} session login`);
+              console.log(`[xuiService] Successfully authenticated via ${sanitizeUrlForLog(fullPath)} session login`);
               break;
             }
           } catch (loginErr) {
+            if (loginErr?.fatalRedirectError) {
+              throw loginErr;
+            }
             lastLoginErr = loginErr;
           }
         }
@@ -12387,7 +13499,8 @@ var init_xuiService = __esm({
             const csrfTimeoutMs = Math.max(60, Math.min(2500, remainingForCsrfMs));
             const { fullPath: csrfPath } = getApiEndpointUrl(config.panelUrl, "/csrf-token");
             const csrfRes = authOptions?.csrfGetFn ? await authOptions.csrfGetFn(csrfPath, headers, csrfTimeoutMs) : await client.get(csrfPath, { headers, timeout: csrfTimeoutMs });
-            if (csrfRes.status === 404 || csrfRes.status === 405 || csrfRes.status === 501) {
+            if (csrfRes.status >= 300 && csrfRes.status < 400) {
+            } else if (csrfRes.status === 404 || csrfRes.status === 405 || csrfRes.status === 501) {
               if (cookieHeader && xuiAuthGenerationByScope.get(scopeKey) === capturedGeneration && capturedGeneration >= globalXuiAuthEpoch) {
                 setBoundedMapEntry(
                   confirmedUnsupportedCsrfByPanel,
@@ -12538,7 +13651,7 @@ var init_xuiService = __esm({
           data,
           headers: reqHeaders,
           timeout: reqTimeoutMs,
-          ...method === "POST" ? { maxRedirects: 0 } : {}
+          maxRedirects: 0
         });
       };
       try {
@@ -12622,33 +13735,39 @@ var init_xuiService = __esm({
         }
         return response.data.obj;
       } catch (error) {
-        console.error(`[xuiService] [API TRANSPORT ERROR] Axios error on ${fullUrl}: ${error.message}`);
-        logAxiosError(error);
+        const secrets = [config.password || "", config.apiToken || ""];
+        console.error(`[xuiService] [API TRANSPORT ERROR] Axios error on ${sanitizeUrlForLog(fullUrl)}: ${sanitizeLogMessage(error?.message, secrets)}`);
+        logAxiosError(error, secrets);
         throw error;
       }
     };
-    testApiConnection = async (config) => {
-      const headers = await getXuiAuthHeaders(config);
+    testApiConnection = async (config, options) => {
+      const secrets = [config.password || "", config.apiToken || ""];
+      const headers = options?.authHeadersFn ? await options.authHeadersFn(config, false) : await getXuiAuthHeaders(config);
       const endpoints = ["/panel/api/inbounds/list", "/panel/api/inbounds", "/api/inbounds/list", "/api/inbounds"];
       let lastError = null;
       for (const ep of endpoints) {
         try {
           const { baseUrl, fullPath, fullUrl } = getApiEndpointUrl(config.panelUrl, ep);
-          const client = createAxiosInstance(baseUrl);
-          console.log(`[xuiService] [TEST API CONNECTION] Full request URL: ${fullUrl} | HTTP method: GET | Endpoint path: ${fullPath}`);
-          const response = await client.request({
+          const safeTarget = sanitizeUrlForLog(fullUrl);
+          console.log(`[xuiService] [TEST API CONNECTION] Target: ${safeTarget} | HTTP method: GET | Endpoint path: ${sanitizeUrlForLog(fullPath)}`);
+          const response = options?.httpRequestFn ? await options.httpRequestFn({ url: fullPath, baseUrl, method: "GET", headers, maxRedirects: 0 }) : await createAxiosInstance(baseUrl).request({
             url: fullPath,
             method: "GET",
-            headers
+            headers,
+            maxRedirects: 0
           });
-          console.log(`[xuiService] [TEST API CONNECTION RESPONSE] Full request URL: ${fullUrl} | HTTP method: GET | Endpoint path: ${fullPath} | HTTP status: ${response.status} ${response.statusText} | Response body:`, JSON.stringify(response.data));
+          console.log(`[xuiService] [TEST API CONNECTION RESPONSE] Target: ${safeTarget} | HTTP method: GET | Endpoint path: ${sanitizeUrlForLog(fullPath)} | HTTP status: ${response.status} ${sanitizeLogMessage(response.statusText || "", secrets)}`);
+          if (response.status >= 300 && response.status < 400) {
+            throw new Error(`Connection test rejected unexpected HTTP redirect (status ${response.status}).`);
+          }
           if (response.status === 200 && (!response.data || response.data.success !== false)) {
             return true;
           }
           lastError = new Error(`Connection test failed: status ${response.status}`);
         } catch (e) {
           lastError = e;
-          logAxiosError(e);
+          logAxiosError(e, secrets);
         }
       }
       throw lastError || new Error("Connection test failed on all endpoints");
@@ -12889,6 +14008,27 @@ var init_xuiService = __esm({
       } catch (error) {
         console.error("[XUI Service] Failed to retrieve system status:", error.message);
         return {};
+      }
+    };
+    getTrafficUsage = async (email) => {
+      const client = await getClientByEmail(email);
+      if (!client) return null;
+      return {
+        up: client.upload,
+        down: client.download,
+        total: client.totalTraffic
+      };
+    };
+    getSubscriptionUriHelper = async (email) => {
+      const client = await getClientByEmail(email);
+      if (!client || !client.subId) return null;
+      try {
+        const config = await getXuiConfig();
+        const { baseUrl, basePath } = parseUrl(config.panelUrl);
+        const subBasePath = basePath.endsWith("/panel") ? basePath.slice(0, -6) : basePath;
+        return `${baseUrl}${subBasePath}/sub/${client.subId}`;
+      } catch (e) {
+        return null;
       }
     };
     getClientExpiry = async (identifier) => {
@@ -15703,6 +16843,10 @@ var init_xuiService = __esm({
     lastPanelDeletionSyncAt = 0;
     PANEL_DELETION_SYNC_LEASE_KEY = "panel_deletion_sync_lease";
     PANEL_DELETION_SYNC_INSTANCE_ID = `inst-${process.pid}-${crypto5.randomUUID().slice(0, 8)}`;
+    resetPanelDeletionSyncSchedulerStateForTests = () => {
+      isPanelDeletionSyncInProgress = false;
+      lastPanelDeletionSyncAt = 0;
+    };
     applySettingsLeaseCasFilters = (query, existingRow) => {
       let q = query.eq("id", PANEL_DELETION_SYNC_LEASE_KEY);
       const existingData = existingRow?.data && typeof existingRow.data === "object" ? existingRow.data : {};
@@ -16229,6 +17373,44 @@ var init_xuiService = __esm({
         }
       }
       return { ok: true, inboundId, clients, clientUuidSet };
+    };
+    fetchUncachedLiveInboundById = async (inboundId, options) => {
+      const normalizedId = Number(inboundId);
+      if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return { status: "error", reason: "invalid_inbound_id" };
+      }
+      try {
+        const effectiveOptions = {
+          ...options,
+          timeoutMs: options?.timeoutMs ?? getXuiSingleInboundTimeoutMs()
+        };
+        const res = await requestApi(`/panel/api/inbounds/get/${normalizedId}`, "GET", void 0, effectiveOptions);
+        const inbound = res && typeof res === "object" && "obj" in res ? res.obj : res;
+        if (inbound === null || inbound === void 0) {
+          return { status: "not_found" };
+        }
+        if (typeof inbound !== "object") {
+          return { status: "error", reason: "malformed_inbound_payload" };
+        }
+        if (Number(inbound.id) !== normalizedId) {
+          return { status: "error", reason: "inbound_id_mismatch" };
+        }
+        const parsed = parseInboundSettingsClientsStrict(inbound);
+        if ("reason" in parsed) {
+          return { status: "error", reason: parsed.reason };
+        }
+        return {
+          status: "found",
+          inbound,
+          clients: parsed.clients,
+          clientUuidSet: parsed.clientUuidSet
+        };
+      } catch (err) {
+        return {
+          status: "error",
+          reason: err?.message || "network_or_panel_error"
+        };
+      }
     };
     fetchUncachedLiveInboundsList = async (options) => {
       try {
@@ -18606,13 +19788,8 @@ var init_xuiService = __esm({
         }
         const doc = res?.data;
         const data = doc && typeof doc.data === "object" && doc.data !== null ? doc.data : {};
-        const panelUrl = String(data.panelUrl || process.env.XUI_PANEL_URL || "").trim();
-        const username = String(data.username || process.env.XUI_USERNAME || "admin").trim();
-        const password = String(
-          data.password || data.apiToken || process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN || ""
-        ).trim();
-        const apiToken = String(data.apiToken || process.env.XUI_API_TOKEN || password).trim();
-        if (!panelUrl) {
+        const resolvedBound = resolveBoundXuiConfigFromSettingsData(data);
+        if (!resolvedBound.ok) {
           return {
             ok: false,
             config: null,
@@ -18620,6 +19797,7 @@ var init_xuiService = __esm({
             errorCode: "panel_config_unavailable"
           };
         }
+        const { panelUrl, username = "admin", password = "", apiToken = "" } = resolvedBound.config;
         try {
           validateXuiPanelUrl(panelUrl);
         } catch {
@@ -20153,102 +21331,8 @@ var notifyCustomerRegistration = async (req, res) => {
   }
 };
 
-// src/api/middleware/authMiddleware.ts
-init_supabase();
-var verifiedTokenCache = /* @__PURE__ */ new Map();
-var TOKEN_CACHE_TTL_MS = 45 * 1e3;
-var roleCache = /* @__PURE__ */ new Map();
-var ROLE_CACHE_TTL_MS = 30 * 1e3;
-var resolveUserRoleFromDb = async (uid) => {
-  if (!uid) return "customer";
-  const now = Date.now();
-  const cached = roleCache.get(uid);
-  if (cached && cached.expiresAt > now) {
-    return cached.role;
-  }
-  const db = supabaseAdmin || supabase;
-  let resolvedRole = "customer";
-  try {
-    const { data: profileData } = await db.from("profiles").select("role").eq("id", uid).maybeSingle();
-    if (profileData?.role) {
-      resolvedRole = String(profileData.role).toLowerCase().trim();
-    } else {
-      const { data: userRoleData } = await db.from("user_roles").select("role").eq("user_id", uid).maybeSingle();
-      if (userRoleData?.role) {
-        resolvedRole = String(userRoleData.role).toLowerCase().trim();
-      } else {
-        const { data: userData } = await db.from("users").select("role").or(`id.eq.${uid},uid.eq.${uid}`).maybeSingle();
-        if (userData?.role) {
-          resolvedRole = String(userData.role).toLowerCase().trim();
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("[AuthMiddleware] Database role lookup warning:", err?.message || err);
-  }
-  if (roleCache.size > 1e3) {
-    roleCache.clear();
-  }
-  roleCache.set(uid, { role: resolvedRole, expiresAt: now + ROLE_CACHE_TTL_MS });
-  return resolvedRole;
-};
-var isUserAdminInDb = async (uid) => {
-  if (!uid) return false;
-  const role = await resolveUserRoleFromDb(uid);
-  return role === "admin" || role === "super_admin";
-};
-var authMiddleware = async (req, res, next) => {
-  const authHeader = req.headers.authorization || req.headers.Authorization || req.header("Authorization");
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Unauthorized: No token provided" });
-    return;
-  }
-  const token = authHeader.slice(7).trim();
-  if (!token || token.split(".").length !== 3) {
-    res.status(401).json({ error: "Unauthorized: Malformed token" });
-    return;
-  }
-  const now = Date.now();
-  const cached = verifiedTokenCache.get(token);
-  if (cached && cached.expiresAt > now) {
-    req.user = cached.user;
-    next();
-    return;
-  }
-  try {
-    const authResult = await Promise.race([
-      supabase.auth.getUser(token),
-      new Promise(
-        (_, reject) => setTimeout(() => reject(new Error("AUTH_SERVICE_TIMEOUT")), 5e3)
-      )
-    ]);
-    const { data: { user }, error } = authResult;
-    if (error || !user) {
-      res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
-      return;
-    }
-    const dbRole = await resolveUserRoleFromDb(user.id);
-    const userObj = {
-      ...user,
-      uid: user.id,
-      email: user.email || "",
-      role: dbRole
-    };
-    if (verifiedTokenCache.size > 500) {
-      verifiedTokenCache.clear();
-    }
-    verifiedTokenCache.set(token, { user: userObj, expiresAt: now + TOKEN_CACHE_TTL_MS });
-    req.user = userObj;
-    next();
-  } catch (error) {
-    if (error?.message === "AUTH_SERVICE_TIMEOUT") {
-      console.error("[AuthMiddleware] Supabase token verification timed out.");
-      res.status(503).json({ error: "Authentication service temporarily unavailable. Please retry." });
-      return;
-    }
-    res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
-  }
-};
+// src/api/routes/authRoutes.ts
+init_authMiddleware();
 
 // src/api/middleware/turnstileMiddleware.ts
 var turnstileMiddleware = async (req, res, next) => {
@@ -20385,26 +21469,94 @@ var authRoutes_default = router;
 
 // src/api/routes/adminRoutes.ts
 init_adminController();
+init_authMiddleware();
 import { Router as Router2 } from "express";
 
 // src/api/middleware/adminMiddleware.ts
-var adminMiddleware = async (req, res, next) => {
-  try {
-    if (!req.user || !req.user.uid) {
-      res.status(401).json({ error: "Unauthorized: No user found" });
-      return;
-    }
-    const isAdmin = await isUserAdminInDb(req.user.uid);
-    if (!isAdmin) {
+init_supabase();
+init_authMiddleware();
+var createAdminMiddleware = (deps) => {
+  const authClient = deps?.authClient !== void 0 ? deps.authClient : supabasePublic;
+  const adminDb = deps?.adminDb !== void 0 ? deps.adminDb : supabaseAdmin;
+  const verifyServiceRole = deps?.verifyServiceRole;
+  return async (req, res, next) => {
+    try {
+      const bearerToken = extractBearerToken(req);
+      if (!bearerToken) {
+        res.status(401).json({ error: "Unauthorized: Valid authentication token required" });
+        return;
+      }
+      let verifiedUserId = null;
+      let verifiedEmail = "";
+      let liveUserObj = null;
+      const existingLive = getLiveAuthVerification(req, bearerToken, authClient);
+      if (existingLive) {
+        verifiedUserId = existingLive.userId;
+        verifiedEmail = existingLive.email;
+      } else {
+        try {
+          liveUserObj = await verifyAccessTokenLive(bearerToken, authClient);
+          if (!liveUserObj?.id) {
+            res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
+            return;
+          }
+          verifiedUserId = String(liveUserObj.id);
+          verifiedEmail = String(liveUserObj.email || "");
+          recordLiveAuthVerification(req, {
+            token: bearerToken,
+            userId: verifiedUserId,
+            email: verifiedEmail,
+            authClient,
+            verifiedAtMs: Date.now(),
+            jwtExpMs: getJwtExpirationMs(bearerToken)
+          });
+        } catch (authErr) {
+          if (authErr?.message === "AUTH_SERVICE_TIMEOUT") {
+            res.status(503).json({ error: "Authentication service temporarily unavailable. Please retry." });
+            return;
+          }
+          res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
+          return;
+        }
+      }
+      if (req.user?.uid && req.user.uid !== verifiedUserId) {
+        res.status(401).json({ error: "Unauthorized: Token identity mismatch" });
+        return;
+      }
+      if (!isServiceRoleClientAvailable(adminDb)) {
+        console.error("[AdminMiddleware] Privileged database client is unavailable; denying admin access.");
+        res.status(403).json({ error: "Forbidden: Admin access required" });
+        return;
+      }
+      if (verifyServiceRole || isRealSupabaseClientShape(adminDb)) {
+        const privCheck = await (verifyServiceRole ? verifyServiceRole(adminDb) : verifyServiceRolePrivilegesReadOnly(adminDb));
+        if (!privCheck?.ok) {
+          console.error("[AdminMiddleware] Service-role privilege verification failed; denying admin access.");
+          res.status(403).json({ error: "Forbidden: Admin access required" });
+          return;
+        }
+      }
+      const isAdmin = await isUserAdminInDb(verifiedUserId, adminDb);
+      if (!isAdmin) {
+        res.status(403).json({ error: "Forbidden: Admin access required" });
+        return;
+      }
+      if (!req.user || !req.user.uid) {
+        req.user = {
+          ...liveUserObj || {},
+          uid: verifiedUserId,
+          email: verifiedEmail,
+          role: "admin"
+        };
+      }
+      req.admin = true;
+      next();
+    } catch {
       res.status(403).json({ error: "Forbidden: Admin access required" });
-      return;
     }
-    req.admin = true;
-    next();
-  } catch (error) {
-    res.status(403).json({ error: "Forbidden: Admin access required" });
-  }
+  };
 };
+var adminMiddleware = createAdminMiddleware();
 
 // src/api/services/vpnService.ts
 init_supabase();
@@ -21211,7 +22363,7 @@ var getMyConfigs = async (uid, email, _token, options) => {
     err.retryable = true;
     return err;
   };
-  const isConfirmedMissingColumnError2 = (err, tableName, columnName) => {
+  const isConfirmedMissingColumnError3 = (err, tableName, columnName) => {
     if (!err) return false;
     const code = String(err?.code || "").trim().toUpperCase();
     const message = String(err?.message || err?.details || err?.hint || "").toLowerCase();
@@ -21324,7 +22476,7 @@ var getMyConfigs = async (uid, email, _token, options) => {
         throw createCustomerQueryFailureError("vpn_configs_customer_uid", byCustomerUidRes.error);
       }
       const userIdMissingColumnOnly = Boolean(
-        byUserIdRes?.error && isConfirmedMissingColumnError2(byUserIdRes.error, "vpn_configs", "user_id")
+        byUserIdRes?.error && isConfirmedMissingColumnError3(byUserIdRes.error, "vpn_configs", "user_id")
       );
       if (byUserIdRes?.error && !userIdMissingColumnOnly) {
         throw createCustomerQueryFailureError("vpn_configs_user_id", byUserIdRes.error);
@@ -24059,6 +25211,7 @@ var resetVpnTraffic = async (userId, userEmail, configUuid, options) => {
 // src/api/controllers/vpnController.ts
 init_xuiService();
 init_supabase();
+init_authMiddleware();
 init_telegramService();
 init_notificationService();
 init_emailService();
@@ -25172,7 +26325,7 @@ var deleteAdminSpecialOfferHandler = async (req, res) => {
 
 // src/api/controllers/paymentSlipController.ts
 init_paymentSlipService();
-var extractBearerToken = (req) => {
+var extractBearerToken2 = (req) => {
   const authHeader = req.headers.authorization || req.headers.Authorization || req.header("Authorization");
   if (authHeader && authHeader.startsWith("Bearer ")) {
     return authHeader.split(" ")[1];
@@ -25190,7 +26343,7 @@ var getPaymentSlipSignedUrlHandler = async (req, res) => {
       requesterUid: req.user?.uid,
       requesterEmail: req.user?.email,
       isAdmin: Boolean(req.admin),
-      userToken: extractBearerToken(req),
+      userToken: extractBearerToken2(req),
       expiresInSeconds
     });
     if (!result.success) {
@@ -25224,7 +26377,7 @@ var uploadPaymentSlipHandler = async (req, res) => {
       base64Data,
       folder: folder || "orders",
       userEmailOrId,
-      userToken: extractBearerToken(req)
+      userToken: extractBearerToken2(req)
     });
     if (!result.success) {
       res.status(400).json(result);
@@ -28476,6 +29629,7 @@ var getSubscription = async (req, res) => {
 };
 
 // src/api/routes/clientRoutes.ts
+init_authMiddleware();
 var router3 = Router3();
 router3.use(authMiddleware);
 router3.get("/status", getStatus);
@@ -28487,10 +29641,89 @@ import { Router as Router4 } from "express";
 
 // src/api/services/userService.ts
 init_supabase();
-var getUserProfile = async (uid) => {
-  const { data: profile } = await supabase.from("profiles").select("*").eq("id", uid).maybeSingle();
+var UUID_REGEX2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var createHttpError = (message, statusCode, code) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  if (code) err.code = code;
+  return err;
+};
+var MAX_TRACKED_SELECTION_SESSIONS = 2e3;
+var SELECTION_SESSION_TTL_MS = 6 * 60 * 60 * 1e3;
+var selectionSessionSeqMap = /* @__PURE__ */ new Map();
+var userProfileWriteQueues = /* @__PURE__ */ new Map();
+var pruneSelectionSessionMap = (nowMs) => {
+  for (const [key, entry] of selectionSessionSeqMap.entries()) {
+    if (nowMs - entry.updatedAt > SELECTION_SESSION_TTL_MS) {
+      selectionSessionSeqMap.delete(key);
+    }
+  }
+  while (selectionSessionSeqMap.size > MAX_TRACKED_SELECTION_SESSIONS) {
+    const oldestKey = selectionSessionSeqMap.keys().next().value;
+    if (!oldestKey) break;
+    selectionSessionSeqMap.delete(oldestKey);
+  }
+};
+var withUserProfileLock = async (uid, fn) => {
+  const key = String(uid || "").trim().toLowerCase();
+  const prev = userProfileWriteQueues.get(key) || Promise.resolve();
+  let releaseNext;
+  const nextGate = new Promise((resolve) => {
+    releaseNext = resolve;
+  });
+  const chained = prev.then(() => nextGate, () => nextGate);
+  userProfileWriteQueues.set(key, chained);
+  await prev.catch(() => {
+  });
+  try {
+    return await fn();
+  } finally {
+    releaseNext();
+    if (userProfileWriteQueues.get(key) === chained) {
+      userProfileWriteQueues.delete(key);
+    }
+  }
+};
+var isConfirmedMissingColumnError2 = (error, columnName) => {
+  if (!error) return false;
+  const code = String(error.code || "").trim().toUpperCase();
+  const message = String(error.message || "");
+  const details = String(error.details || "");
+  const combined = `${message} ${details}`.toLowerCase();
+  if (code === "42501" || combined.includes("forbidden") || combined.includes("permission denied") || combined.includes("row-level security")) {
+    return false;
+  }
+  const hasMissingColCode = code === "42703" || code === "PGRST204";
+  const hasMissingColText = /column\s+["'`]?[a-z0-9_.]+["'`]?\s+(?:of\s+relation\s+["'`]?[a-z0-9_.]+["'`]?\s+)?does not exist/i.test(
+    combined
+  ) || /could not find the\s+['"`]?[a-z0-9_]+['"`]?\s+column/i.test(combined);
+  if (!hasMissingColCode && !hasMissingColText) {
+    return false;
+  }
+  if (columnName) {
+    const escapedCol = columnName.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const colBoundaryRegex = new RegExp(`(?:^|[^a-z0-9_])${escapedCol}(?:$|[^a-z0-9_])`, "i");
+    return colBoundaryRegex.test(combined);
+  }
+  return true;
+};
+var isOptionalTableMissingError = (error) => {
+  if (!error) return false;
+  const code = String(error.code || "").trim().toUpperCase();
+  const combined = `${error.message || ""} ${error.details || ""}`.toLowerCase();
+  return code === "42P01" || code === "PGRST205" || /relation\s+["'`]?[a-z0-9_.]+["'`]?\s+does not exist/i.test(combined) || /could not find the table/i.test(combined);
+};
+var isPermissionDeniedError = (error) => {
+  if (!error) return false;
+  const code = String(error.code || "").trim().toUpperCase();
+  const combined = `${error.message || ""} ${error.details || ""}`.toLowerCase();
+  return code === "42501" || combined.includes("forbidden") || combined.includes("permission denied") || combined.includes("row-level security");
+};
+var getUserProfile = async (uid, deps) => {
+  const db = deps?.db || supabase;
+  const { data: profile } = await db.from("profiles").select("*").eq("id", uid).maybeSingle();
   if (profile) return profile;
-  const { data: user } = await supabase.from("users").select("*").or(`id.eq.${uid},uid.eq.${uid}`).maybeSingle();
+  const { data: user } = await db.from("users").select("*").or(`id.eq.${uid},uid.eq.${uid}`).maybeSingle();
   return user || null;
 };
 var MAX_AVATAR_DATA_URL_LENGTH = 2 * 1024 * 1024;
@@ -28499,9 +29732,7 @@ var validateAvatarUrl = (rawUrl) => {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
   if (trimmed.length > MAX_AVATAR_DATA_URL_LENGTH) {
-    const err2 = new Error("Avatar URL or image data is too large.");
-    err2.statusCode = 400;
-    throw err2;
+    throw createHttpError("Avatar URL or image data is too large.", 400);
   }
   if (SAFE_AVATAR_DATA_URL_REGEX.test(trimmed)) {
     return trimmed;
@@ -28513,52 +29744,356 @@ var validateAvatarUrl = (rawUrl) => {
     }
   } catch {
   }
-  const err = new Error(
-    "Invalid avatar URL. Only HTTP(S) URLs or standard PNG/JPG/WEBP/GIF image data URLs are allowed."
+  throw createHttpError(
+    "Invalid avatar URL. Only HTTP(S) URLs or standard PNG/JPG/WEBP/GIF image data URLs are allowed.",
+    400
   );
-  err.statusCode = 400;
-  throw err;
 };
-var updateUserProfile = async (uid, data) => {
-  const allowedData = {
-    updated_at: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  if (data.full_name !== void 0) allowedData.full_name = String(data.full_name || "").trim().slice(0, 120);
-  if (data.phone !== void 0) allowedData.phone = String(data.phone || "").trim().slice(0, 40);
-  if (data.country !== void 0) allowedData.country = String(data.country || "").trim().slice(0, 80);
-  if (data.address !== void 0) allowedData.address = String(data.address || "").trim().slice(0, 300);
-  if (data.avatar_url !== void 0) allowedData.avatar_url = validateAvatarUrl(data.avatar_url);
-  let { data: updated, error } = await supabase.from("profiles").update(allowedData).eq("id", uid).select().maybeSingle();
-  if (error && error.message?.includes("column")) {
-    console.warn("[userService] Database schema pending migration for extended profile columns:", error.message);
-    const fallbackData = { updated_at: (/* @__PURE__ */ new Date()).toISOString() };
-    if (data.full_name !== void 0) fallbackData.full_name = String(data.full_name || "").trim();
-    if (data.phone !== void 0) fallbackData.phone = String(data.phone || "").trim();
-    const retry = await supabase.from("profiles").update(fallbackData).eq("id", uid).select().maybeSingle();
-    if (!retry.error) {
-      return { ...retry.data, ...allowedData };
-    }
+var INELIGIBLE_ACCOUNT_OR_CONFIG_STATUSES = /* @__PURE__ */ new Set([
+  "deleted",
+  "purged",
+  "removed",
+  "rejected",
+  "revoked",
+  "revoke_failed",
+  "cancelled",
+  "failed",
+  "pending"
+]);
+var INELIGIBLE_ORDER_STATUSES = /* @__PURE__ */ new Set([
+  "rejected",
+  "cancelled",
+  "failed",
+  "deleted"
+]);
+var INELIGIBLE_ORDER_PAYMENT_STATUSES = /* @__PURE__ */ new Set([
+  "rejected",
+  "failed",
+  "cancelled",
+  "refunded"
+]);
+var INELIGIBLE_ORDER_PROVISIONING_STATUSES = /* @__PURE__ */ new Set([
+  "revoked",
+  "revoke_failed",
+  "rejected"
+]);
+var SELECTABLE_ORDER_STATUSES = /* @__PURE__ */ new Set(["approved", "completed", "active"]);
+var isRowDeleted = (row) => {
+  if (!row || typeof row !== "object") return false;
+  return row.deleted === true || row.is_deleted === true || Boolean(String(row.deleted_at || "").trim()) || Boolean(String(row.deleted_from_panel_at || "").trim());
+};
+var validateSelectableVpnUuidForUser = async (uid, rawUuid, db = supabase) => {
+  const uidNorm = String(uid || "").trim().toLowerCase();
+  if (!uidNorm) {
+    throw createHttpError("Authenticated user ID is required.", 400);
   }
-  if (error) {
-    let { data: upserted, error: upsertErr } = await supabase.from("profiles").upsert({ id: uid, ...allowedData }, { onConflict: "id" }).select().maybeSingle();
-    if (upsertErr && upsertErr.message?.includes("column")) {
-      const fallbackData = { id: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
-      if (data.full_name !== void 0) fallbackData.full_name = String(data.full_name || "").trim();
-      if (data.phone !== void 0) fallbackData.phone = String(data.phone || "").trim();
-      const retryUpsert = await supabase.from("profiles").upsert(fallbackData, { onConflict: "id" }).select().maybeSingle();
-      if (!retryUpsert.error) {
-        return { ...retryUpsert.data, ...allowedData };
+  if (typeof rawUuid !== "string") {
+    throw createHttpError("Invalid VPN configuration UUID.", 400);
+  }
+  const trimmedUuid = rawUuid.trim();
+  if (!trimmedUuid || !UUID_REGEX2.test(trimmedUuid)) {
+    throw createHttpError("Invalid VPN configuration UUID format.", 400);
+  }
+  const normUuid = trimmedUuid.toLowerCase();
+  let matchedOwnedCount = 0;
+  let matchedApprovedOrdersForUser = 0;
+  let canonicalUuid = trimmedUuid;
+  const linkedOrderIds = /* @__PURE__ */ new Set();
+  const { data: accounts, error: accountsErr } = await db.from("vpn_accounts").select("*").ilike("uuid", normUuid);
+  if (accountsErr) {
+    throw accountsErr;
+  }
+  if (Array.isArray(accounts)) {
+    for (const acc of accounts) {
+      const rowUid = String(acc?.user_id || "").trim().toLowerCase();
+      if (!rowUid || rowUid !== uidNorm) {
+        throw createHttpError("You do not have permission to select this VPN configuration.", 403);
       }
-      upsertErr = retryUpsert.error;
+      const st = String(acc?.status || "active").trim().toLowerCase();
+      if (isRowDeleted(acc) || INELIGIBLE_ACCOUNT_OR_CONFIG_STATUSES.has(st)) {
+        throw createHttpError("Selected VPN configuration is not eligible for activation.", 403);
+      }
+      if (acc?.order_id) {
+        linkedOrderIds.add(String(acc.order_id).trim());
+      }
+      if (acc?.uuid && String(acc.uuid).trim().toLowerCase() === normUuid) {
+        canonicalUuid = String(acc.uuid).trim();
+      }
+      matchedOwnedCount += 1;
     }
-    if (upsertErr) throw upsertErr;
-    return upserted;
   }
-  return updated;
+  const { data: configs, error: configsErr } = await db.from("vpn_configs").select("*").ilike("uuid", normUuid);
+  if (configsErr && !isOptionalTableMissingError(configsErr)) {
+    throw configsErr;
+  }
+  if (Array.isArray(configs)) {
+    for (const cfg of configs) {
+      const rowUid = String(cfg?.user_id || "").trim().toLowerCase();
+      const rowCustUid = String(cfg?.customer_uid || "").trim().toLowerCase();
+      if (rowUid && rowCustUid && rowUid !== rowCustUid) {
+        throw createHttpError("You do not have permission to select this VPN configuration.", 403);
+      }
+      if (!rowUid && !rowCustUid) {
+        throw createHttpError("You do not have permission to select this VPN configuration.", 403);
+      }
+      if (rowUid && rowUid !== uidNorm || rowCustUid && rowCustUid !== uidNorm) {
+        throw createHttpError("You do not have permission to select this VPN configuration.", 403);
+      }
+      const st = String(cfg?.status || "active").trim().toLowerCase();
+      if (isRowDeleted(cfg) || INELIGIBLE_ACCOUNT_OR_CONFIG_STATUSES.has(st)) {
+        throw createHttpError("Selected VPN configuration is not eligible for activation.", 403);
+      }
+      if (cfg?.order_id) {
+        linkedOrderIds.add(String(cfg.order_id).trim());
+      }
+      if (cfg?.uuid && String(cfg.uuid).trim().toLowerCase() === normUuid) {
+        canonicalUuid = String(cfg.uuid).trim();
+      }
+      matchedOwnedCount += 1;
+    }
+  }
+  const { data: directOrders, error: ordersErr } = await db.from("orders").select("*").ilike("client_uuid", normUuid);
+  if (ordersErr) {
+    throw ordersErr;
+  }
+  const allOrdersById = /* @__PURE__ */ new Map();
+  if (Array.isArray(directOrders)) {
+    for (const ord of directOrders) {
+      const key = String(ord?.id ?? ord?.order_id ?? Math.random());
+      allOrdersById.set(key, ord);
+    }
+  }
+  for (const linkedOrderId of linkedOrderIds) {
+    if (!linkedOrderId) continue;
+    const isUuidOrderId = UUID_REGEX2.test(linkedOrderId);
+    const { data: byOrderIdRows, error: byOrderErr } = await db.from("orders").select("*").eq(isUuidOrderId ? "id" : "order_id", linkedOrderId);
+    if (byOrderErr) {
+      throw byOrderErr;
+    }
+    if (Array.isArray(byOrderIdRows)) {
+      for (const ord of byOrderIdRows) {
+        const key = String(ord?.id ?? ord?.order_id ?? Math.random());
+        allOrdersById.set(key, ord);
+      }
+    }
+  }
+  for (const ord of allOrdersById.values()) {
+    const ordCustId = String(ord?.customer_id || "").trim().toLowerCase();
+    if (ordCustId && ordCustId !== uidNorm) {
+      throw createHttpError("You do not have permission to select this VPN configuration.", 403);
+    }
+    const ordStatus = String(ord?.status || "").trim().toLowerCase();
+    const ordPayStatus = String(ord?.payment_status || "").trim().toLowerCase();
+    const ordProvStatus = String(ord?.provisioning_status || "").trim().toLowerCase();
+    if (isRowDeleted(ord) || INELIGIBLE_ORDER_STATUSES.has(ordStatus) || INELIGIBLE_ORDER_PAYMENT_STATUSES.has(ordPayStatus) || INELIGIBLE_ORDER_PROVISIONING_STATUSES.has(ordProvStatus)) {
+      throw createHttpError("Selected VPN configuration is not eligible for activation.", 403);
+    }
+    const ordClientUuid = String(ord?.client_uuid || "").trim().toLowerCase();
+    const isProvisionallyActive = ordStatus === "pending" && ordProvStatus === "provisional" && Boolean(String(ord?.vless_url || "").trim());
+    if (ordClientUuid === normUuid && ordCustId === uidNorm && (SELECTABLE_ORDER_STATUSES.has(ordStatus) || isProvisionallyActive)) {
+      matchedApprovedOrdersForUser += 1;
+    }
+  }
+  if (matchedOwnedCount < 1 && matchedApprovedOrdersForUser < 1) {
+    throw createHttpError("Selected VPN configuration was not found for your account.", 403);
+  }
+  const { data: grants, error: grantsErr } = await db.from("vpn_entitlement_grants").select("*").ilike("client_uuid", normUuid);
+  if (grantsErr && !isOptionalTableMissingError(grantsErr)) {
+    throw grantsErr;
+  }
+  if (Array.isArray(grants) && grants.length > 0) {
+    let hasRevokedOrderGrant = false;
+    let hasActiveOrderGrant = false;
+    for (const grant of grants) {
+      const grantUid = String(grant?.user_id || "").trim().toLowerCase();
+      if (grantUid && grantUid !== uidNorm) {
+        throw createHttpError("You do not have permission to select this VPN configuration.", 403);
+      }
+      const grantType = String(grant?.grant_type || "").trim().toLowerCase();
+      const grantStatus = String(grant?.status || "").trim().toLowerCase();
+      if (grantType === "new_order") {
+        if (grantStatus === "revoked" || grantStatus === "revoke_failed") {
+          hasRevokedOrderGrant = true;
+        } else if (grantStatus === "verified" || grantStatus === "provisional") {
+          hasActiveOrderGrant = true;
+        }
+      }
+    }
+    if (hasRevokedOrderGrant && !hasActiveOrderGrant) {
+      throw createHttpError("Selected VPN configuration has been revoked and cannot be activated.", 403);
+    }
+  }
+  const { data: provOps, error: provOpsErr } = await db.from("provisioning_operations").select("*").ilike("client_uuid", normUuid);
+  if (provOpsErr && !isOptionalTableMissingError(provOpsErr)) {
+    throw provOpsErr;
+  }
+  if (Array.isArray(provOps)) {
+    for (const op of provOps) {
+      if (String(op?.status || "").trim().toLowerCase() === "uncertain") {
+        throw createHttpError("Selected VPN configuration is pending verification and cannot be activated yet.", 403);
+      }
+    }
+  }
+  return canonicalUuid;
+};
+var updateUserProfile = async (uid, data, deps) => {
+  const db = deps?.db || supabase;
+  const cleanUid = String(uid || "").trim();
+  if (!cleanUid) {
+    throw createHttpError("Authenticated user ID is required.", 400);
+  }
+  const payload = data && typeof data === "object" ? data : {};
+  const hasActiveVpnField = payload.active_vpn_uuid !== void 0;
+  const hasUuidField = payload.uuid !== void 0;
+  const isVpnSelectionUpdate = hasActiveVpnField || hasUuidField;
+  const rawSessionId = typeof payload.selection_session_id === "string" ? payload.selection_session_id.trim().slice(0, 120) : "";
+  const rawSeqNum = Number(payload.selection_seq);
+  const selectionSeq = Number.isSafeInteger(rawSeqNum) && rawSeqNum > 0 ? rawSeqNum : null;
+  const seqKey = isVpnSelectionUpdate && rawSessionId && selectionSeq !== null ? `${cleanUid.toLowerCase()}::${rawSessionId}` : "";
+  if (seqKey && selectionSeq !== null) {
+    const nowMs = Date.now();
+    pruneSelectionSessionMap(nowMs);
+    const existing = selectionSessionSeqMap.get(seqKey);
+    if (existing && existing.maxSeq >= selectionSeq) {
+      throw createHttpError(
+        "Stale VPN selection request superseded by a newer selection.",
+        409,
+        "STALE_VPN_SELECTION_REQUEST"
+      );
+    }
+    selectionSessionSeqMap.set(seqKey, { maxSeq: selectionSeq, updatedAt: nowMs });
+  }
+  const assertSelectionStillCurrent = () => {
+    if (!isVpnSelectionUpdate) return;
+    if (deps?.shouldAbort?.()) {
+      throw createHttpError(
+        "Request closed or timed out before saving VPN selection.",
+        409,
+        "SELECTION_REQUEST_ABORTED"
+      );
+    }
+    if (seqKey && selectionSeq !== null) {
+      const latest = selectionSessionSeqMap.get(seqKey);
+      if (latest && latest.maxSeq > selectionSeq) {
+        throw createHttpError(
+          "Stale VPN selection request superseded by a newer selection.",
+          409,
+          "STALE_VPN_SELECTION_REQUEST"
+        );
+      }
+    }
+  };
+  return withUserProfileLock(cleanUid, async () => {
+    assertSelectionStillCurrent();
+    const allowedData = {
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (payload.full_name !== void 0) allowedData.full_name = String(payload.full_name || "").trim().slice(0, 120);
+    if (payload.phone !== void 0) allowedData.phone = String(payload.phone || "").trim().slice(0, 40);
+    if (payload.country !== void 0) allowedData.country = String(payload.country || "").trim().slice(0, 80);
+    if (payload.address !== void 0) allowedData.address = String(payload.address || "").trim().slice(0, 300);
+    if (payload.avatar_url !== void 0) allowedData.avatar_url = validateAvatarUrl(payload.avatar_url);
+    if (isVpnSelectionUpdate) {
+      const rawActive = payload.active_vpn_uuid;
+      const rawUuid = payload.uuid;
+      if (hasActiveVpnField && hasUuidField) {
+        if (rawActive === null && rawUuid === null) {
+          allowedData.active_vpn_uuid = null;
+          allowedData.uuid = null;
+        } else if (rawActive === null || rawUuid === null) {
+          throw createHttpError("Conflicting active_vpn_uuid and uuid values.", 400);
+        } else {
+          if (typeof rawActive !== "string" || typeof rawUuid !== "string") {
+            throw createHttpError("Invalid VPN configuration UUID.", 400);
+          }
+          const trimActive = rawActive.trim();
+          const trimUuid = rawUuid.trim();
+          if (!trimActive || !trimUuid) {
+            throw createHttpError("Invalid VPN configuration UUID format.", 400);
+          }
+          if (trimActive.toLowerCase() !== trimUuid.toLowerCase()) {
+            throw createHttpError("Conflicting active_vpn_uuid and uuid values.", 400);
+          }
+          const validatedUuid = await validateSelectableVpnUuidForUser(cleanUid, trimActive, db);
+          allowedData.active_vpn_uuid = validatedUuid;
+          allowedData.uuid = validatedUuid;
+        }
+      } else {
+        const singleRaw = hasActiveVpnField ? rawActive : rawUuid;
+        if (singleRaw === null) {
+          allowedData.active_vpn_uuid = null;
+          allowedData.uuid = null;
+        } else {
+          const validatedUuid = await validateSelectableVpnUuidForUser(cleanUid, singleRaw, db);
+          allowedData.active_vpn_uuid = validatedUuid;
+          allowedData.uuid = validatedUuid;
+        }
+      }
+    }
+    assertSelectionStillCurrent();
+    const buildLegacySchemaFallbackData = (base, missingErr) => {
+      const fallback = { updated_at: base.updated_at };
+      if (base.full_name !== void 0) fallback.full_name = base.full_name;
+      if (base.phone !== void 0) fallback.phone = base.phone;
+      if (base.uuid !== void 0 && !isConfirmedMissingColumnError2(missingErr, "uuid")) {
+        fallback.uuid = base.uuid;
+      }
+      if (base.active_vpn_uuid !== void 0 && !isConfirmedMissingColumnError2(missingErr, "active_vpn_uuid")) {
+        fallback.active_vpn_uuid = base.active_vpn_uuid;
+      }
+      return fallback;
+    };
+    const { data: updated, error } = await db.from("profiles").update(allowedData).eq("id", cleanUid).select().maybeSingle();
+    if (error) {
+      if (isPermissionDeniedError(error)) {
+        throw createHttpError(error.message || "Permission denied updating profile.", 403);
+      }
+      if (isConfirmedMissingColumnError2(error)) {
+        console.warn("[userService] Database schema pending migration for profile columns:", error.message);
+        const fallbackData = buildLegacySchemaFallbackData(allowedData, error);
+        const retry = await db.from("profiles").update(fallbackData).eq("id", cleanUid).select().maybeSingle();
+        if (retry.error) {
+          if (isPermissionDeniedError(retry.error)) {
+            throw createHttpError(retry.error.message || "Permission denied updating profile.", 403);
+          }
+          throw retry.error;
+        }
+        if (retry.data) {
+          return { ...retry.data, ...fallbackData };
+        }
+      } else {
+        throw error;
+      }
+    }
+    if (updated) {
+      return updated;
+    }
+    assertSelectionStillCurrent();
+    const { data: upserted, error: upsertErr } = await db.from("profiles").upsert({ id: cleanUid, ...allowedData }, { onConflict: "id" }).select().maybeSingle();
+    if (upsertErr) {
+      if (isPermissionDeniedError(upsertErr)) {
+        throw createHttpError(upsertErr.message || "Permission denied updating profile.", 403);
+      }
+      if (isConfirmedMissingColumnError2(upsertErr)) {
+        const fallbackData = { id: cleanUid, ...buildLegacySchemaFallbackData(allowedData, upsertErr) };
+        const retryUpsert = await db.from("profiles").upsert(fallbackData, { onConflict: "id" }).select().maybeSingle();
+        if (retryUpsert.error) {
+          if (isPermissionDeniedError(retryUpsert.error)) {
+            throw createHttpError(retryUpsert.error.message || "Permission denied updating profile.", 403);
+          }
+          throw retryUpsert.error;
+        }
+        return retryUpsert.data ? { ...retryUpsert.data, ...fallbackData } : fallbackData;
+      }
+      throw upsertErr;
+    }
+    return upserted;
+  });
 };
 
 // src/api/controllers/userController.ts
 init_notificationService();
+init_authMiddleware();
 init_telegramService();
 init_emailService();
 var getProfile = async (req, res) => {
@@ -28575,17 +30110,30 @@ var getProfile = async (req, res) => {
   }
 };
 var updateProfile = async (req, res) => {
+  let clientClosed = false;
+  if (typeof res?.on === "function") {
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        clientClosed = true;
+      }
+    });
+  }
   try {
     const uid = req.user?.uid;
     if (!uid) {
       res.status(400).json({ error: "No uid found" });
       return;
     }
-    const profile = await updateUserProfile(uid, req.body);
+    const profile = await updateUserProfile(uid, req.body, {
+      shouldAbort: () => clientClosed
+    });
     res.json({ success: true, profile });
   } catch (error) {
-    if (error?.statusCode === 400) {
-      res.status(400).json({ error: error.message || "Invalid profile input." });
+    if (error?.statusCode === 400 || error?.statusCode === 403 || error?.statusCode === 409) {
+      res.status(error.statusCode).json({
+        error: error.message || "Invalid profile input.",
+        ...error.code ? { code: error.code } : {}
+      });
       return;
     }
     res.status(500).json({ error: "Failed to update profile." });
@@ -28778,6 +30326,7 @@ var notifyLiveChat = async (req, res) => {
 };
 
 // src/api/routes/userRoutes.ts
+init_authMiddleware();
 var router4 = Router4();
 router4.post("/support/public", supportRateLimit, turnstileMiddleware, notifySupportTicket);
 router4.use(authMiddleware);
@@ -28813,128 +30362,202 @@ import { Router as Router5 } from "express";
 init_xuiService();
 init_supabase();
 var MASKED_PASSWORD_SENTINEL = "********";
-var getSettings = async (_req, res) => {
-  try {
-    const settings = await getMaskedXuiSettings();
-    res.json({ success: true, settings });
-  } catch (error) {
-    res.status(500).json({ error: "Failed to load 3X-UI settings." });
+var resolveBoundStoredXuiSecret = async (candidatePanelUrl, operation, dbClient = supabaseAdmin, xui = xuiService_exports) => {
+  if (!isServiceRoleClientAvailable(dbClient)) {
+    throw new Error("Failed to verify existing 3X-UI panel binding.");
   }
-};
-var getServerStatus = async (_req, res) => {
-  try {
-    const status = await getSystemStatus();
-    res.json({ success: true, status });
-  } catch (error) {
-    res.status(500).json({ error: error?.message || "Failed to fetch 3X-UI status." });
+  const { data: doc, error } = await dbClient.from("settings").select("data").eq("id", "xui").maybeSingle();
+  if (error) {
+    throw new Error("Failed to verify existing 3X-UI panel binding.");
   }
-};
-var getInbounds2 = async (_req, res) => {
-  try {
-    const inbounds = await getInbounds();
-    res.json({ success: true, inbounds });
-  } catch (error) {
-    res.status(500).json({ error: error?.message || "Failed to fetch 3X-UI inbounds." });
+  const existing = doc?.data && typeof doc.data === "object" ? doc.data : {};
+  const dbPanelUrl = String(existing.panelUrl || "").trim();
+  const dbSecret = String(existing.password || existing.apiToken || "").trim();
+  if (dbSecret && !dbPanelUrl) {
+    throw new Error(
+      "Stored 3X-UI credentials lack a bound panel URL; explicitly provide new 3X-UI credentials."
+    );
   }
-};
-var resolveStoredXuiSecret = async () => {
-  const { data: doc } = await supabaseAdmin.from("settings").select("data").eq("id", "xui").maybeSingle();
-  const existing = doc?.data || {};
-  return String(
-    existing.password || existing.apiToken || process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN || ""
-  ).trim();
-};
-var testConnection = async (req, res) => {
-  console.log(`[XUI Controller] testConnection called by admin: ${req.user?.email}`);
-  try {
-    const { panelUrl, username, password } = req.body || {};
-    const validatedUrl = validateXuiPanelUrl(panelUrl);
-    let effectivePassword = String(password || "").trim();
-    if (!effectivePassword || effectivePassword === MASKED_PASSWORD_SENTINEL) {
-      effectivePassword = await resolveStoredXuiSecret();
-    }
-    if (!effectivePassword) {
-      res.status(400).json({ error: "API token or password is required to test connection." });
-      return;
-    }
-    await testApiConnection({
-      panelUrl: validatedUrl,
-      apiToken: effectivePassword,
-      password: effectivePassword,
-      username: String(username || "admin").trim()
-    });
-    res.json({ success: true, connected: true });
-  } catch (error) {
-    console.error(`[XUI Controller] testConnection failed:`, error?.message || error);
-    res.status(400).json({ error: error?.message || "Connection test failed." });
+  let trustedPanelUrl = "";
+  let boundSecret = "";
+  if (dbPanelUrl) {
+    trustedPanelUrl = dbPanelUrl;
+    boundSecret = dbSecret;
+  } else {
+    trustedPanelUrl = String(process.env.XUI_PANEL_URL || "").trim();
+    boundSecret = String(process.env.XUI_PASSWORD || process.env.XUI_API_TOKEN || "").trim();
   }
+  if (!trustedPanelUrl || !xui.isSameTrustedPanelDestination(candidatePanelUrl, trustedPanelUrl)) {
+    throw new Error(
+      operation === "test" ? "Explicitly provide new 3X-UI credentials when testing a different or unconfigured panel URL." : "Explicitly provide new 3X-UI credentials when configuring a new or changed panel URL."
+    );
+  }
+  if (!boundSecret) {
+    throw new Error(
+      operation === "test" ? "API token or password is required to test connection." : "API token or password is required."
+    );
+  }
+  return {
+    secret: boundSecret,
+    trustedPanelUrl: xui.canonicalizeXuiPanelUrl(trustedPanelUrl)
+  };
 };
-var saveSettings = async (req, res) => {
-  try {
-    const { panelUrl, username, password, panelName } = req.body || {};
-    const validatedUrl = validateXuiPanelUrl(panelUrl);
-    const cleanUsername = String(username || "admin").trim();
-    const cleanPanelName = String(panelName || "Primary Node").trim().slice(0, 120);
-    let effectivePassword = String(password || "").trim();
-    if (!effectivePassword || effectivePassword === MASKED_PASSWORD_SENTINEL) {
-      effectivePassword = await resolveStoredXuiSecret();
-    }
-    if (!effectivePassword) {
-      res.status(400).json({ error: "API token or password is required." });
-      return;
-    }
-    let connected = false;
+var createXuiControllerHandlers = (deps) => {
+  const xui = deps?.xui || xuiService_exports;
+  const dbClient = deps?.dbClient !== void 0 ? deps.dbClient : supabaseAdmin;
+  const getSettings2 = async (_req, res) => {
     try {
-      await testApiConnection({
+      const settings = await xui.getMaskedXuiSettings({ dbClient });
+      res.json({ success: true, settings });
+    } catch {
+      res.status(500).json({ error: "Failed to load 3X-UI settings." });
+    }
+  };
+  const getServerStatus2 = async (_req, res) => {
+    try {
+      const status = await xui.getSystemStatus();
+      res.json({ success: true, status });
+    } catch (error) {
+      res.status(500).json({ error: xui.sanitizeLogMessage(error?.message || "Failed to fetch 3X-UI status.") });
+    }
+  };
+  const getInbounds3 = async (_req, res) => {
+    try {
+      const inbounds = await xui.getInbounds();
+      res.json({ success: true, inbounds });
+    } catch (error) {
+      res.status(500).json({ error: xui.sanitizeLogMessage(error?.message || "Failed to fetch 3X-UI inbounds.") });
+    }
+  };
+  const testConnection2 = async (req, res) => {
+    console.log(`[XUI Controller] testConnection initiated by admin uid: ${req.user?.uid || "unknown"}`);
+    let rawPassword = "";
+    try {
+      const { panelUrl, username, password } = req.body || {};
+      const validatedUrl = xui.validateXuiPanelUrl(panelUrl);
+      rawPassword = String(password || "").trim();
+      let effectivePassword = rawPassword;
+      if (!effectivePassword || effectivePassword === MASKED_PASSWORD_SENTINEL) {
+        const bound = await resolveBoundStoredXuiSecret(validatedUrl, "test", dbClient, xui);
+        effectivePassword = bound.secret;
+      }
+      if (!effectivePassword) {
+        res.status(400).json({ error: "API token or password is required to test connection." });
+        return;
+      }
+      await xui.testApiConnection({
         panelUrl: validatedUrl,
         apiToken: effectivePassword,
         password: effectivePassword,
-        username: cleanUsername
+        username: String(username || "admin").trim()
       });
-      connected = true;
-    } catch (testErr) {
-      console.warn("[XUI Controller] Saved settings connection check failed:", testErr?.message || testErr);
+      res.json({ success: true, connected: true });
+    } catch (error) {
+      const safeMsg = xui.sanitizeLogMessage(error?.message || "Connection test failed.", [rawPassword]);
+      console.error(`[XUI Controller] testConnection failed: ${safeMsg}`);
+      res.status(400).json({ error: safeMsg });
     }
-    await supabaseAdmin.from("settings").upsert(
-      {
-        id: "xui",
-        data: {
+  };
+  const saveSettings2 = async (req, res) => {
+    let rawPassword = "";
+    try {
+      const { panelUrl, username, password, panelName } = req.body || {};
+      const validatedUrl = xui.validateXuiPanelUrl(panelUrl);
+      const cleanUsername = String(username || "admin").trim();
+      const cleanPanelName = String(panelName || "Primary Node").trim().slice(0, 120);
+      rawPassword = String(password || "").trim();
+      let effectivePassword = rawPassword;
+      if (!effectivePassword || effectivePassword === MASKED_PASSWORD_SENTINEL) {
+        const bound = await resolveBoundStoredXuiSecret(validatedUrl, "save", dbClient, xui);
+        effectivePassword = bound.secret;
+      }
+      if (!effectivePassword) {
+        res.status(400).json({ error: "API token or password is required." });
+        return;
+      }
+      let connected = false;
+      try {
+        await xui.testApiConnection({
           panelUrl: validatedUrl,
           apiToken: effectivePassword,
-          username: cleanUsername,
-          panelName: cleanPanelName,
-          status: connected ? "connected" : "disconnected",
-          lastSync: (/* @__PURE__ */ new Date()).toISOString()
+          password: effectivePassword,
+          username: cleanUsername
+        });
+        connected = true;
+      } catch (testErr) {
+        console.warn(
+          "[XUI Controller] Saved settings connection check failed:",
+          xui.sanitizeLogMessage(testErr?.message || testErr, [effectivePassword])
+        );
+      }
+      if (!isServiceRoleClientAvailable(dbClient)) {
+        throw new Error("Database admin client unavailable.");
+      }
+      const { error: saveError } = await dbClient.from("settings").upsert(
+        {
+          id: "xui",
+          data: {
+            panelUrl: validatedUrl,
+            apiToken: effectivePassword,
+            username: cleanUsername,
+            panelName: cleanPanelName,
+            status: connected ? "connected" : "disconnected",
+            lastSync: (/* @__PURE__ */ new Date()).toISOString()
+          },
+          updated_at: (/* @__PURE__ */ new Date()).toISOString()
         },
-        updated_at: (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { onConflict: "id" }
-    );
-    invalidateXuiConfigCache();
-    res.json({ success: true, connected });
-  } catch (error) {
-    res.status(400).json({ error: error?.message || "Failed to save 3X-UI settings." });
-  }
+        { onConflict: "id" }
+      );
+      if (saveError) {
+        throw new Error("Failed to save 3X-UI settings.");
+      }
+      xui.invalidateXuiConfigCache();
+      res.json({ success: true, connected });
+    } catch (error) {
+      res.status(400).json({ error: xui.sanitizeLogMessage(error?.message || "Failed to save 3X-UI settings.", [rawPassword]) });
+    }
+  };
+  const deleteSettings2 = async (_req, res) => {
+    try {
+      if (!isServiceRoleClientAvailable(dbClient)) {
+        throw new Error("Database admin client unavailable.");
+      }
+      await dbClient.from("settings").delete().eq("id", "xui");
+      xui.invalidateXuiConfigCache();
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ error: "Failed to remove 3X-UI settings." });
+    }
+  };
+  const syncClients2 = async (_req, res) => {
+    try {
+      const result = await xui.syncDeleted3XUiClients();
+      res.json({ success: true, ...result });
+    } catch (error) {
+      res.status(500).json({ success: false, error: xui.sanitizeLogMessage(error?.message || "Synchronization failed") });
+    }
+  };
+  return {
+    getSettings: getSettings2,
+    getServerStatus: getServerStatus2,
+    getInbounds: getInbounds3,
+    testConnection: testConnection2,
+    saveSettings: saveSettings2,
+    deleteSettings: deleteSettings2,
+    syncClients: syncClients2
+  };
 };
-var deleteSettings = async (_req, res) => {
-  try {
-    await supabaseAdmin.from("settings").delete().eq("id", "xui");
-    invalidateXuiConfigCache();
-    res.json({ success: true });
-  } catch (error) {
-    res.status(500).json({ error: "Failed to remove 3X-UI settings." });
-  }
-};
-var syncClients = async (_req, res) => {
-  try {
-    const result = await syncDeleted3XUiClients();
-    res.json({ success: true, ...result });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error?.message || "Synchronization failed" });
-  }
-};
+var defaultHandlers2 = createXuiControllerHandlers();
+var getSettings = defaultHandlers2.getSettings;
+var getServerStatus = defaultHandlers2.getServerStatus;
+var getInbounds2 = defaultHandlers2.getInbounds;
+var testConnection = defaultHandlers2.testConnection;
+var saveSettings = defaultHandlers2.saveSettings;
+var deleteSettings = defaultHandlers2.deleteSettings;
+var syncClients = defaultHandlers2.syncClients;
 
 // src/api/routes/xuiRoutes.ts
+init_authMiddleware();
 var router5 = Router5();
 router5.use(authMiddleware);
 router5.use(adminMiddleware);
@@ -28943,6 +30566,7 @@ var xuiRoutes_default = router5;
 
 // src/api/routes/threeXuiRoutes.ts
 import { Router as Router6 } from "express";
+init_authMiddleware();
 var router6 = Router6();
 router6.use(authMiddleware);
 router6.use(adminMiddleware);
@@ -28956,6 +30580,7 @@ var threeXuiRoutes_default = router6;
 
 // src/api/routes/renewRoutes.ts
 init_renewController();
+init_authMiddleware();
 import { Router as Router7 } from "express";
 var router7 = Router7();
 router7.use(authMiddleware);
@@ -28972,6 +30597,7 @@ var renewRoutes_default = router7;
 
 // src/api/routes/vpnRoutes.ts
 import { Router as Router8 } from "express";
+init_authMiddleware();
 var router8 = Router8();
 router8.get("/discounts/active", getPublicActiveDiscountsHandler);
 router8.get("/special-offers/active", getPublicActiveSpecialOffersHandler);
@@ -28994,6 +30620,7 @@ var vpnRoutes_default = router8;
 
 // src/api/routes/aiRoutes.ts
 import { Router as Router9 } from "express";
+init_authMiddleware();
 var router9 = Router9();
 router9.get("/config", getPublicAiConfigHandler);
 router9.post("/chat", postAiChatHandler);

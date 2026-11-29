@@ -5,6 +5,7 @@ import { supabase, supabaseAdmin, getAuthenticatedSupabase } from '../../lib/sup
 import {
   PlanPricingConfig,
   StorePackageDefinition,
+  DEFAULT_STORE_PACKAGES,
   getLivePlanPricing,
   getAllAvailablePackages,
   getBaseOriginalPriceWithConfig,
@@ -142,6 +143,80 @@ export function isSpecialOfferActiveAndVisible(
   return computeSpecialOfferStatus(offer, nowMs) === 'Active';
 }
 
+export class RenewalPackageCategoryConflictError extends Error {
+  readonly code = 'CONFLICTING_PACKAGE_CATEGORY_METADATA';
+  readonly statusCode = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'RenewalPackageCategoryConflictError';
+  }
+}
+
+function normalizeExplicitVpnCategory(raw?: string | null): 'SIM' | 'ROUTER' | null {
+  const norm = String(raw || '').trim().toUpperCase();
+  if (norm === 'ROUTER') return 'ROUTER';
+  if (norm === 'SIM') return 'SIM';
+  return null;
+}
+
+function hasRouterAccountHint(text: string): boolean {
+  const tokens = String(text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some(
+    (t) => t === 'router' || t === 'fiber' || t === 'fibre' || t === 'slt' || t.startsWith('slt')
+  );
+}
+
+function hasFinite100GbHint(text: string): boolean {
+  return /100\s*gb|sim_100/i.test(String(text || ''));
+}
+
+function resolveAuthoritativePackageCandidate(
+  cand: string | null | undefined,
+  pkgList: StorePackageDefinition[]
+): StorePackageDefinition | null {
+  const trimmed = String(cand || '').trim();
+  if (!trimmed) return null;
+  const lowerCand = trimmed.toLowerCase();
+  if (
+    lowerCand === 'sim 100gb' ||
+    lowerCand === 'sim_100' ||
+    lowerCand === 'sim unlimited' ||
+    lowerCand === 'sim_unlimited' ||
+    lowerCand === 'router unlimited' ||
+    lowerCand === 'router_unlimited'
+  ) {
+    return null;
+  }
+
+  const fromList = pkgList.find((p) => {
+    const ids = getAllIdentifiersForPackage(p.id, p.name, [p.templateId, ...(p.aliases || [])]);
+    return ids.has(lowerCand);
+  });
+  if (fromList) return fromList;
+
+  const canonical = findCanonicalPackage(trimmed, pkgList);
+  if (canonical) return canonical;
+
+  // Fallback substring scan sorted longest package name first so "DIALOG ZOOM 224" (SIM) beats "DIALOG ZOOM" (ROUTER)
+  const normalizedCand = lowerCand.replace(/[_-]+/g, ' ');
+  const sortedPool = [...pkgList].sort((a, b) => b.name.length - a.name.length);
+  for (const pkg of sortedPool) {
+    const pkgNameLower = pkg.name.toLowerCase();
+    const pkgIdSpaced = pkg.id.toLowerCase().replace(/[_-]+/g, ' ');
+    if (
+      (pkgNameLower.length >= 4 && normalizedCand.includes(pkgNameLower)) ||
+      (pkgIdSpaced.length >= 4 && normalizedCand.includes(pkgIdSpaced))
+    ) {
+      return pkg;
+    }
+  }
+  return null;
+}
+
 export function resolveVpnAccountPackage(
   input: {
     packageId?: string | null;
@@ -164,7 +239,8 @@ export function resolveVpnAccountPackage(
   planId: 'sim_100' | 'sim_unlimited' | 'router_unlimited';
   hasSpecificPackage: boolean;
 } {
-  const pkgList = availablePackages && availablePackages.length > 0 ? availablePackages : [];
+  const pkgList =
+    availablePackages && availablePackages.length > 0 ? availablePackages : DEFAULT_STORE_PACKAGES;
   const candidateStrings = [
     input.packageId,
     input.packageName,
@@ -200,7 +276,7 @@ export function resolveVpnAccountPackage(
       break;
     }
 
-    const canonical = findCanonicalPackage(cand);
+    const canonical = findCanonicalPackage(cand, pkgList);
     if (canonical) {
       matchedPackage = canonical;
       break;
@@ -208,11 +284,12 @@ export function resolveVpnAccountPackage(
   }
 
   // Fallback substring scan for remarks like "user_DIALOG_TIKTOK_100GB" or "HUTCH ZOOM - Unlimited"
+  // Sort longest package names first so "DIALOG ZOOM 224" (SIM) beats "DIALOG ZOOM" (ROUTER).
   if (!matchedPackage) {
-    const searchPool = pkgList.length > 0 ? pkgList : [];
+    const sortedSearchPool = [...pkgList].sort((a, b) => b.name.length - a.name.length);
     for (const cand of candidateStrings) {
       const normalizedCand = cand.toLowerCase().replace(/[_-]+/g, ' ');
-      for (const pkg of searchPool) {
+      for (const pkg of sortedSearchPool) {
         const pkgNameLower = pkg.name.toLowerCase();
         const pkgIdSpaced = pkg.id.toLowerCase().replace(/[_-]+/g, ' ');
         if (
@@ -227,52 +304,72 @@ export function resolveVpnAccountPackage(
     }
   }
 
-  // Determine tier / planId
-  const rawPlanHint = [
-    input.planId,
-    input.packageType,
-    input.planName,
-    input.dataLimit,
+  // 1. Authoritative category resolution: matchedPackage.category MUST take precedence.
+  // Submitted renewal planId, category, and packageType never override the original account category.
+  const accountLevelHint = [
     input.packageName,
     input.configName,
     input.remark,
+    input.dataLimit,
   ]
-    .map((s) => String(s || '').toLowerCase())
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
     .join(' ');
 
-  let planId = 'sim_100' as 'sim_100' | 'sim_unlimited' | 'router_unlimited';
-  if (
-    input.planId === 'router_unlimited' ||
-    String(input.category || '').toUpperCase() === 'ROUTER' ||
-    matchedPackage?.category === 'ROUTER' ||
-    rawPlanHint.includes('router') ||
-    rawPlanHint.includes('fiber') ||
-    rawPlanHint.includes('slt')
-  ) {
-    planId = 'router_unlimited';
+  const explicitCategory = normalizeExplicitVpnCategory(input.category);
+  const submittedPlanIdNorm = String(input.planId || '').trim().toLowerCase();
+
+  let category: 'SIM' | 'ROUTER';
+  if (matchedPackage) {
+    category = matchedPackage.category === 'ROUTER' ? 'ROUTER' : 'SIM';
+  } else if (hasRouterAccountHint(accountLevelHint)) {
+    category = 'ROUTER';
+  } else if (hasFinite100GbHint(accountLevelHint)) {
+    category = 'SIM';
+  } else if (explicitCategory) {
+    category = explicitCategory;
   } else if (
-    input.planId === 'sim_100' ||
-    rawPlanHint.includes('100gb') ||
-    rawPlanHint.includes('100 gb') ||
-    rawPlanHint.includes('sim_100')
+    submittedPlanIdNorm === 'router_unlimited' ||
+    hasRouterAccountHint([input.packageType, input.planName].map((s) => String(s || '')).join(' '))
   ) {
-    planId = 'sim_100';
-  } else if (
-    input.planId === 'sim_unlimited' ||
-    rawPlanHint.includes('unlimited') ||
-    rawPlanHint.includes('sim_unlimited')
-  ) {
-    planId = 'sim_unlimited';
-  } else if (matchedPackage) {
-    planId =
-      String(matchedPackage.category) === 'ROUTER'
-        ? 'router_unlimited'
-        : matchedPackage.packageType === 'SIM Unlimited'
-        ? 'sim_unlimited'
-        : 'sim_100';
+    category = 'ROUTER';
+  } else {
+    category = 'SIM';
   }
 
-  const category: 'SIM' | 'ROUTER' = planId === 'router_unlimited' ? 'ROUTER' : 'SIM';
+  // 2. Enforce category-compatible tier (planId & packageType) strictly within resolved category
+  let planId: 'sim_100' | 'sim_unlimited' | 'router_unlimited';
+  if (category === 'ROUTER') {
+    planId = 'router_unlimited';
+  } else if (submittedPlanIdNorm === 'sim_100') {
+    planId = 'sim_100';
+  } else if (submittedPlanIdNorm === 'sim_unlimited') {
+    planId = 'sim_unlimited';
+  } else {
+    const nonRouterTierText = [input.packageType, input.planName, input.dataLimit]
+      .map((s) => String(s || '').trim())
+      .filter((s) => s.length > 0 && !hasRouterAccountHint(s))
+      .join(' ')
+      .toLowerCase();
+
+    if (hasFinite100GbHint(nonRouterTierText)) {
+      planId = 'sim_100';
+    } else if (
+      nonRouterTierText.includes('unlimited') ||
+      nonRouterTierText.includes('sim_unlimited')
+    ) {
+      planId = 'sim_unlimited';
+    } else if (matchedPackage) {
+      planId = matchedPackage.packageType === 'SIM Unlimited' ? 'sim_unlimited' : 'sim_100';
+    } else if (hasFinite100GbHint(accountLevelHint)) {
+      planId = 'sim_100';
+    } else if (accountLevelHint.toLowerCase().includes('unlimited')) {
+      planId = 'sim_unlimited';
+    } else {
+      planId = 'sim_100';
+    }
+  }
+
   const packageType: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited' =
     planId === 'router_unlimited'
       ? 'Router Unlimited'
@@ -1168,6 +1265,34 @@ export async function verifySpecialOfferCheckoutPrice(params: {
  * - Validates selected duration (1, 3, or 6 months) and VPN package/account eligibility.
  * - Prevents frontend price manipulation and duplicate discounts (never applies 1-month discounts to 3/6 month offers).
  */
+function parseOrderPaymentExtraJson(rawPaymentMethod: unknown): Record<string, any> {
+  if (!rawPaymentMethod) return {};
+  if (typeof rawPaymentMethod === 'object') return rawPaymentMethod as Record<string, any>;
+  const trimmed = String(rawPaymentMethod).trim();
+  if (!trimmed.startsWith('{')) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function resolvePackageTypeCategorySignal(raw?: string | null): 'SIM' | 'ROUTER' | null {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val) return null;
+  const hasRouter = hasRouterAccountHint(val) || val === 'router_unlimited';
+  const hasSim = val.includes('sim') || val === 'sim_100' || val === 'sim_unlimited' || hasFinite100GbHint(val);
+  if (hasRouter && hasSim) {
+    throw new RenewalPackageCategoryConflictError(
+      `Conflicting package type category metadata "${raw}".`
+    );
+  }
+  if (hasRouter) return 'ROUTER';
+  if (hasSim) return 'SIM';
+  return null;
+}
+
 export async function verifyRenewalCheckoutPrice(params: {
   durationMonths: number;
   offerId?: string | null;
@@ -1182,6 +1307,7 @@ export async function verifyRenewalCheckoutPrice(params: {
   packageType?: string | null;
   vpnAccountUuid?: string | null;
   vpnAccountId?: string | null;
+  dbClient?: any;
   customPlans?: PlanPricingConfig;
   customOffers?: SpecialOfferRecord[];
   customPackages?: StorePackageDefinition[];
@@ -1218,75 +1344,307 @@ export async function verifyRenewalCheckoutPrice(params: {
     params.customPackages ? Promise.resolve(params.customPackages) : getAllAvailablePackages(undefined, false),
   ]);
 
+  // 1. Validate submitted renewal tier & category fields for internal consistency BEFORE combining with account records
+  const submittedPlanIdRaw = String(params.planId || '').trim().toLowerCase();
+  let submittedPlanIdCategory: 'SIM' | 'ROUTER' | null = null;
+  if (submittedPlanIdRaw) {
+    if (submittedPlanIdRaw === 'router_unlimited') {
+      submittedPlanIdCategory = 'ROUTER';
+    } else if (submittedPlanIdRaw === 'sim_100' || submittedPlanIdRaw === 'sim_unlimited') {
+      submittedPlanIdCategory = 'SIM';
+    } else {
+      throw new RenewalPackageCategoryConflictError(
+        `Unsupported or invalid renewal plan tier "${params.planId}".`
+      );
+    }
+  }
+
+  let submittedExplicitCategory: 'SIM' | 'ROUTER' | null = null;
+  if (params.category !== undefined && params.category !== null && String(params.category).trim() !== '') {
+    submittedExplicitCategory = normalizeExplicitVpnCategory(params.category);
+    if (!submittedExplicitCategory) {
+      throw new RenewalPackageCategoryConflictError(
+        `Invalid renewal package category "${params.category}".`
+      );
+    }
+  }
+
+  const submittedPackageTypeCategory = resolvePackageTypeCategorySignal(params.packageType);
+
+  let submittedPlanNameTierCategory: 'SIM' | 'ROUTER' | null = null;
+  if (params.planName) {
+    const planNameStr = String(params.planName).trim();
+    const planNamePkg = resolveAuthoritativePackageCandidate(planNameStr, availablePackages);
+    const planNameTypeSig = resolvePackageTypeCategorySignal(planNameStr);
+    if (planNamePkg && planNameTypeSig && planNamePkg.category !== planNameTypeSig) {
+      throw new RenewalPackageCategoryConflictError(
+        `Conflicting package and tier metadata in renewal plan "${params.planName}".`
+      );
+    }
+    submittedPlanNameTierCategory = planNameTypeSig || planNamePkg?.category || null;
+  }
+
+  const submittedCanonicalPkg =
+    resolveAuthoritativePackageCandidate(params.packageId, availablePackages) ||
+    resolveAuthoritativePackageCandidate(params.packageName, availablePackages) ||
+    null;
+
+  // Detect contradictions among customer-submitted renewal fields themselves
+  const submittedCategories = new Set<'SIM' | 'ROUTER'>();
+  if (submittedPlanIdCategory) submittedCategories.add(submittedPlanIdCategory);
+  if (submittedExplicitCategory) submittedCategories.add(submittedExplicitCategory);
+  if (submittedPackageTypeCategory) submittedCategories.add(submittedPackageTypeCategory);
+  if (submittedPlanNameTierCategory) submittedCategories.add(submittedPlanNameTierCategory);
+  if (submittedCanonicalPkg) submittedCategories.add(submittedCanonicalPkg.category);
+
+  if (submittedCategories.size > 1) {
+    throw new RenewalPackageCategoryConflictError(
+      'Conflicting SIM and Router renewal package metadata submitted. Please refresh and select a compatible renewal tier.'
+    );
+  }
+
+  // 2. Independently determine original account category from DB records (never influenced by submitted tier fields)
+  let dbPackageId: string | null = null;
   let dbPackageName: string | null = null;
+  let dbConfigName: string | null = null;
+  let dbPackageType: string | null = null;
   let dbRemark: string | null = null;
   let dbDataLimit: string | null = null;
+  let dbMatchedPkg: StorePackageDefinition | null = null;
+  let dbAuthoritativeCategory: 'SIM' | 'ROUTER' | null = null;
 
-  // If vpnAccountUuid or vpnAccountId is provided, inspect Supabase records so we know the account's real VPN package
-  if ((params.vpnAccountUuid || params.vpnAccountId) && !params.customPackages) {
-    try {
-      const db = getDbClient();
-      if (params.vpnAccountUuid) {
-        const [{ data: cfgRow }, { data: accRow }, { data: ordRow }] = await Promise.all([
-          db.from('vpn_configs').select('package_name, data_limit, order_id').eq('uuid', params.vpnAccountUuid).maybeSingle(),
-          db.from('vpn_accounts').select('remark, data_limit, order_id').eq('uuid', params.vpnAccountUuid).maybeSingle(),
-          db.from('orders').select('package_name, payment_method').eq('client_uuid', params.vpnAccountUuid).maybeSingle(),
-        ]);
-        dbPackageName = cfgRow?.package_name || ordRow?.package_name || null;
-        dbRemark = accRow?.remark || null;
-        dbDataLimit = cfgRow?.data_limit || accRow?.data_limit || null;
+  const requestedUuid = String(params.vpnAccountUuid || '').trim();
+  const requestedAccountId = String(params.vpnAccountId || '').trim();
 
-        if (!dbPackageName && (cfgRow?.order_id || accRow?.order_id)) {
-          const orderLookupId = cfgRow?.order_id || accRow?.order_id;
-          const { data: linkedOrder } = await db
-            .from('orders')
-            .select('package_name')
-            .eq('id', orderLookupId)
-            .maybeSingle();
-          if (linkedOrder?.package_name) {
-            dbPackageName = linkedOrder.package_name;
-          }
-        }
-      } else if (params.vpnAccountId) {
-        const { data: accRow } = await db
+  if (requestedUuid || requestedAccountId) {
+    const db = params.dbClient || getDbClient();
+
+    let accById: any = null;
+    if (requestedAccountId) {
+      const { data, error } = await db
+        .from('vpn_accounts')
+        .select('id, user_id, order_id, email, remark, uuid, data_limit, total_bytes')
+        .eq('id', requestedAccountId)
+        .maybeSingle();
+      if (error) {
+        throw new Error('Unable to verify the selected VPN account record.');
+      }
+      accById = data || null;
+    }
+
+    const effectiveUuid = requestedUuid || String(accById?.uuid || '').trim();
+
+    let cfgRow: any = null;
+    let accByUuid: any = null;
+    let ordRow: any = null;
+
+    if (effectiveUuid) {
+      const [cfgRes, accUuidRes, ordRes] = await Promise.all([
+        db
+          .from('vpn_configs')
+          .select('id, customer_uid, order_id, package_name, package_type, config_name, data_limit, uuid')
+          .eq('uuid', effectiveUuid)
+          .maybeSingle(),
+        db
           .from('vpn_accounts')
-          .select('uuid, remark, data_limit, order_id')
-          .eq('id', params.vpnAccountId)
+          .select('id, user_id, order_id, email, remark, uuid, data_limit, total_bytes')
+          .eq('uuid', effectiveUuid)
+          .maybeSingle(),
+        db
+          .from('orders')
+          .select('id, order_id, customer_id, email, package_name, template_id, client_uuid, payment_method')
+          .eq('client_uuid', effectiveUuid)
+          .maybeSingle(),
+      ]);
+
+      if (cfgRes.error || accUuidRes.error || ordRes.error) {
+        throw new Error('Unable to verify the original VPN account package category.');
+      }
+
+      cfgRow = cfgRes.data || null;
+      accByUuid = accUuidRes.data || null;
+      ordRow = ordRes.data || null;
+    }
+
+    if (accById && accByUuid && String(accById.id) !== String(accByUuid.id)) {
+      throw new RenewalPackageCategoryConflictError(
+        'Selected VPN account ID and UUID do not refer to the same VPN account.'
+      );
+    }
+    if (
+      accById?.uuid &&
+      requestedUuid &&
+      String(accById.uuid).trim().toLowerCase() !== requestedUuid.toLowerCase()
+    ) {
+      throw new RenewalPackageCategoryConflictError(
+        'Selected VPN account UUID does not match the account record.'
+      );
+    }
+
+    const accRow = accByUuid || accById;
+
+    let linkedOrder: any = null;
+    const orderLookupId = String(cfgRow?.order_id || accRow?.order_id || '').trim();
+    if (!ordRow && orderLookupId) {
+      const isUuidOrderId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        orderLookupId
+      );
+      if (isUuidOrderId) {
+        const { data, error } = await db
+          .from('orders')
+          .select('id, order_id, customer_id, email, package_name, template_id, client_uuid, payment_method')
+          .eq('id', orderLookupId)
           .maybeSingle();
-        if (accRow) {
-          dbRemark = accRow.remark || null;
-          dbDataLimit = accRow.data_limit || null;
-          if (accRow.order_id) {
-            const { data: linkedOrder } = await db
-              .from('orders')
-              .select('package_name')
-              .eq('id', accRow.order_id)
-              .maybeSingle();
-            if (linkedOrder?.package_name) {
-              dbPackageName = linkedOrder.package_name;
-            }
-          }
+        if (error) {
+          throw new Error('Unable to verify the linked order package category.');
+        }
+        linkedOrder = data || null;
+      }
+      if (!linkedOrder) {
+        const { data, error } = await db
+          .from('orders')
+          .select('id, order_id, customer_id, email, package_name, template_id, client_uuid, payment_method')
+          .eq('order_id', orderLookupId)
+          .maybeSingle();
+        if (error) {
+          throw new Error('Unable to verify the linked order package category.');
+        }
+        linkedOrder = data || null;
+      }
+    }
+
+    const effectiveOrder = ordRow || linkedOrder;
+    const orderExtra = parseOrderPaymentExtraJson(effectiveOrder?.payment_method);
+
+    const dbEvidenceCategories = new Set<'SIM' | 'ROUTER'>();
+    const dbPackageCandidates = [
+      effectiveOrder?.template_id,
+      orderExtra?.packageId,
+      orderExtra?.package_id,
+      orderExtra?.templateId,
+      orderExtra?.template_id,
+      cfgRow?.package_name,
+      cfgRow?.config_name,
+      effectiveOrder?.package_name,
+      orderExtra?.packageName,
+      orderExtra?.package_name,
+      orderExtra?.plan,
+      accRow?.remark,
+    ]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean);
+
+    for (const dbCand of dbPackageCandidates) {
+      const matched = resolveAuthoritativePackageCandidate(dbCand, availablePackages);
+      if (matched) {
+        dbEvidenceCategories.add(matched.category);
+        if (!dbMatchedPkg) {
+          dbMatchedPkg = matched;
         }
       }
-    } catch (_err) {
-      // Non-blocking fallback to passed parameters
     }
+
+    const dbConfigTypeCat = resolvePackageTypeCategorySignal(cfgRow?.package_type);
+    if (dbConfigTypeCat) dbEvidenceCategories.add(dbConfigTypeCat);
+
+    const dbOrderExtraCat = normalizeExplicitVpnCategory(orderExtra?.category);
+    if (dbOrderExtraCat) dbEvidenceCategories.add(dbOrderExtraCat);
+
+    const dbOrderExtraTypeCat = resolvePackageTypeCategorySignal(orderExtra?.packageType);
+    if (dbOrderExtraTypeCat) dbEvidenceCategories.add(dbOrderExtraTypeCat);
+
+    dbDataLimit = cfgRow?.data_limit || accRow?.data_limit || null;
+    const dbTotalBytes = Number(accRow?.total_bytes || 0);
+    if (dbTotalBytes > 0 || hasFinite100GbHint(String(dbDataLimit || ''))) {
+      dbEvidenceCategories.add('SIM');
+    }
+
+    if (accRow?.remark && !resolveAuthoritativePackageCandidate(accRow.remark, availablePackages)) {
+      if (hasRouterAccountHint(accRow.remark)) {
+        dbEvidenceCategories.add('ROUTER');
+      } else if (hasFinite100GbHint(accRow.remark)) {
+        dbEvidenceCategories.add('SIM');
+      }
+    }
+
+    if (dbEvidenceCategories.size > 1) {
+      throw new RenewalPackageCategoryConflictError(
+        'Ambiguous or conflicting SIM/Router metadata on the existing VPN account. Cross-category renewal is blocked.'
+      );
+    }
+
+    if (dbEvidenceCategories.size === 0) {
+      throw new RenewalPackageCategoryConflictError(
+        'Missing authoritative SIM/Router package category on the selected VPN account. Please contact support before renewing.'
+      );
+    }
+
+    dbAuthoritativeCategory = Array.from(dbEvidenceCategories)[0];
+    dbPackageId =
+      dbMatchedPkg?.id ||
+      effectiveOrder?.template_id ||
+      orderExtra?.packageId ||
+      orderExtra?.package_id ||
+      null;
+    dbPackageName =
+      dbMatchedPkg?.name ||
+      cfgRow?.package_name ||
+      effectiveOrder?.package_name ||
+      orderExtra?.packageName ||
+      orderExtra?.package_name ||
+      orderExtra?.plan ||
+      null;
+    dbConfigName = cfgRow?.config_name || cfgRow?.package_name || null;
+    dbPackageType = cfgRow?.package_type || orderExtra?.packageType || null;
+    dbRemark = accRow?.remark || null;
+
+    // 3. Reject any submitted renewal tier / category / package that conflicts with original account category
+    for (const subCat of submittedCategories) {
+      if (subCat !== dbAuthoritativeCategory) {
+        throw new RenewalPackageCategoryConflictError(
+          dbAuthoritativeCategory === 'SIM'
+            ? 'Incompatible renewal tier: SIM VPN accounts can only be renewed with SIM 100GB or SIM Unlimited tiers, not Router Unlimited.'
+            : 'Incompatible renewal tier: Router VPN accounts can only be renewed with the Router Unlimited tier, not SIM tiers.'
+        );
+      }
+    }
+  } else if (submittedCategories.size === 0) {
+    throw new RenewalPackageCategoryConflictError(
+      'Missing authoritative SIM/Router package category for renewal validation.'
+    );
+  }
+
+  const effectiveAuthoritativeCategory =
+    dbAuthoritativeCategory ||
+    submittedCanonicalPkg?.category ||
+    (submittedCategories.size === 1 ? Array.from(submittedCategories)[0] : null);
+
+  if (!effectiveAuthoritativeCategory) {
+    throw new RenewalPackageCategoryConflictError(
+      'Unable to determine a compatible SIM or Router renewal category.'
+    );
   }
 
   const resolved = resolveVpnAccountPackage(
     {
-      packageId: params.packageId,
-      packageName: params.packageName || dbPackageName,
-      configName: params.configName || dbPackageName,
-      remark: params.remark || dbRemark,
-      dataLimit: params.dataLimit || dbDataLimit,
+      packageId: dbMatchedPkg?.id || dbPackageId || params.packageId,
+      packageName: dbMatchedPkg?.name || dbPackageName || params.packageName,
+      configName: dbConfigName || params.configName || dbPackageName,
+      remark: dbRemark || params.remark,
+      dataLimit: dbDataLimit || params.dataLimit,
       planId: params.planId,
       planName: params.planName,
-      category: params.category,
-      packageType: params.packageType,
+      category: effectiveAuthoritativeCategory,
+      packageType: dbPackageType || params.packageType,
     },
     availablePackages
   );
+
+  if (resolved.category !== effectiveAuthoritativeCategory) {
+    throw new RenewalPackageCategoryConflictError(
+      'Resolved renewal package category conflicts with the authoritative VPN account category.'
+    );
+  }
 
   // 1-Month Standard Renewal: use authoritative 1-month pricing + active 1-month discount (never Special Offers)
   if (durationMonths === 1) {
@@ -1328,6 +1686,14 @@ export async function verifyRenewalCheckoutPrice(params: {
 
   let targetOffer: SpecialOfferRecord | undefined;
 
+  const offerMatchExtraIds = [
+    dbPackageId,
+    dbPackageName,
+    ...(dbMatchedPkg ? [] : [params.packageId, params.packageName]),
+    resolved.matchedPackage?.templateId,
+    ...(resolved.matchedPackage?.aliases || []),
+  ];
+
   if (params.offerId) {
     targetOffer = allOffers.find((o) => o.id === params.offerId);
     if (!targetOffer) {
@@ -1361,13 +1727,7 @@ export async function verifyRenewalCheckoutPrice(params: {
           o,
           resolved.canonicalPackageId,
           resolved.canonicalPackageName,
-          [
-            params.packageId,
-            params.packageName,
-            dbPackageName,
-            resolved.matchedPackage?.templateId,
-            ...(resolved.matchedPackage?.aliases || []),
-          ],
+          offerMatchExtraIds,
           availablePackages
         )
     );
@@ -1386,13 +1746,7 @@ export async function verifyRenewalCheckoutPrice(params: {
       targetOffer,
       resolved.canonicalPackageId,
       resolved.canonicalPackageName,
-      [
-        params.packageId,
-        params.packageName,
-        dbPackageName,
-        resolved.matchedPackage?.templateId,
-        ...(resolved.matchedPackage?.aliases || []),
-      ],
+      offerMatchExtraIds,
       availablePackages
     )
   ) {
