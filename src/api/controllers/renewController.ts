@@ -241,20 +241,30 @@ export async function persistAutoRenewalBlockedReasonCas(
   };
 }
 
+const isStrictEnvTrue = (raw: string | undefined): boolean =>
+  String(raw || 'false').trim().toLowerCase() === 'true';
+
 /**
  * Feature flag helpers:
- * Both flags default to false.
- * Automatic renewals are controlled independently via AUTO_ACTIVATE_RENEWALS_ENABLED
- * and require a separate, explicit, non-empty AUTO_ACTIVATE_RENEWALS_ALLOWLIST.
+ * All flags default to false.
+ * Automatic new orders are controlled via AUTO_ACTIVATE_NEW_ORDERS_ENABLED,
+ * with optional global rollout via AUTO_ACTIVATE_NEW_ORDERS_ALL_CUSTOMERS=true
+ * or allowlist scoping via AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST.
+ * Automatic renewals are controlled independently via AUTO_ACTIVATE_RENEWALS_ENABLED,
+ * requiring either explicit AUTO_ACTIVATE_RENEWALS_ALL_CUSTOMERS=true or a separate,
+ * explicit, non-empty AUTO_ACTIVATE_RENEWALS_ALLOWLIST (fail-closed when empty).
  */
 export const isAutoActivateNewOrdersEnabled = (): boolean =>
-  String(process.env.AUTO_ACTIVATE_NEW_ORDERS_ENABLED || 'false').trim().toLowerCase() === 'true';
+  isStrictEnvTrue(process.env.AUTO_ACTIVATE_NEW_ORDERS_ENABLED);
+
+export const isAutoActivateNewOrdersAllCustomersEnabled = (): boolean =>
+  isStrictEnvTrue(process.env.AUTO_ACTIVATE_NEW_ORDERS_ALL_CUSTOMERS);
 
 /**
  * Optional controlled rollout allowlist (comma-separated lowercase emails or user UIDs).
- * When AUTO_ACTIVATE_NEW_ORDERS_ENABLED=true AND AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST is non-empty,
- * ONLY matching authorized test accounts receive automatic provisional activation; all other
- * customers remain on the normal manual verification queue.
+ * When AUTO_ACTIVATE_NEW_ORDERS_ENABLED=true AND AUTO_ACTIVATE_NEW_ORDERS_ALL_CUSTOMERS is not 'true'
+ * AND AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST is non-empty, ONLY matching authorized test accounts
+ * receive automatic provisional activation; all other customers remain on the normal manual verification queue.
  */
 export const getAutoActivateNewOrdersAllowlist = (): string[] =>
   String(process.env.AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST || '')
@@ -264,20 +274,30 @@ export const getAutoActivateNewOrdersAllowlist = (): string[] =>
 
 export const isUserAuthorizedForAutoActivateNewOrders = (uid?: string | null, email?: string | null): boolean => {
   if (!isAutoActivateNewOrdersEnabled()) return false;
-  const allowlist = getAutoActivateNewOrdersAllowlist();
-  if (allowlist.length === 0) return true;
   const normUid = String(uid || '').trim().toLowerCase();
   const normEmail = String(email || '').trim().toLowerCase();
-  return Boolean((normUid && allowlist.includes(normUid)) || (normEmail && allowlist.includes(normEmail)));
+  if (!normUid && !normEmail) return false;
+  if (isAutoActivateNewOrdersAllCustomersEnabled()) return true;
+  const allowlist = getAutoActivateNewOrdersAllowlist();
+  if (allowlist.length === 0) return true;
+  return Boolean(
+    (normUid && normUid !== '*' && allowlist.includes(normUid)) ||
+    (normEmail && normEmail !== '*' && allowlist.includes(normEmail))
+  );
 };
 
 export const isAutoActivateRenewalsEnabled = (): boolean =>
-  String(process.env.AUTO_ACTIVATE_RENEWALS_ENABLED || 'false').trim().toLowerCase() === 'true';
+  isStrictEnvTrue(process.env.AUTO_ACTIVATE_RENEWALS_ENABLED);
+
+export const isAutoActivateRenewalsAllCustomersEnabled = (): boolean =>
+  isStrictEnvTrue(process.env.AUTO_ACTIVATE_RENEWALS_ALL_CUSTOMERS);
 
 /**
  * Mandatory safety requirement:
- * Automatic renewals require a separate, explicit, non-empty AUTO_ACTIVATE_RENEWALS_ALLOWLIST
- * during initial testing and must NEVER inherit AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST.
+ * Unless AUTO_ACTIVATE_RENEWALS_ALL_CUSTOMERS=true is explicitly set alongside
+ * AUTO_ACTIVATE_RENEWALS_ENABLED=true, automatic renewals require a separate, explicit,
+ * non-empty AUTO_ACTIVATE_RENEWALS_ALLOWLIST (fail-closed when empty) and must NEVER
+ * inherit AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST or AUTO_ACTIVATE_NEW_ORDERS_ALL_CUSTOMERS.
  */
 export const getAutoActivateRenewalsAllowlist = (): string[] =>
   String(process.env.AUTO_ACTIVATE_RENEWALS_ALLOWLIST || '')
@@ -287,11 +307,16 @@ export const getAutoActivateRenewalsAllowlist = (): string[] =>
 
 export const isUserAuthorizedForAutoActivateRenewals = (uid?: string | null, email?: string | null): boolean => {
   if (!isAutoActivateRenewalsEnabled()) return false;
-  const allowlist = getAutoActivateRenewalsAllowlist();
-  if (allowlist.length === 0) return false;
   const normUid = String(uid || '').trim().toLowerCase();
   const normEmail = String(email || '').trim().toLowerCase();
-  return Boolean((normUid && allowlist.includes(normUid)) || (normEmail && allowlist.includes(normEmail)));
+  if (!normUid && !normEmail) return false;
+  if (isAutoActivateRenewalsAllCustomersEnabled()) return true;
+  const allowlist = getAutoActivateRenewalsAllowlist();
+  if (allowlist.length === 0) return false;
+  return Boolean(
+    (normUid && normUid !== '*' && allowlist.includes(normUid)) ||
+    (normEmail && normEmail !== '*' && allowlist.includes(normEmail))
+  );
 };
 
 const getSafeOrderSourceLabel = (
@@ -310,15 +335,25 @@ const evaluateAutoActivationDebugContext = (
   rawSource?: unknown
 ) => {
   const flagEnvPresent = process.env.AUTO_ACTIVATE_NEW_ORDERS_ENABLED !== undefined;
+  const allCustomersFlagEnvPresent = process.env.AUTO_ACTIVATE_NEW_ORDERS_ALL_CUSTOMERS !== undefined;
   const allowlistEnvPresent = process.env.AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST !== undefined;
   const flagEnabled = isAutoActivateNewOrdersEnabled();
+  const allCustomersEnabled = isAutoActivateNewOrdersAllCustomersEnabled();
   const allowlist = getAutoActivateNewOrdersAllowlist();
   const allowlistConfigured = allowlist.length > 0;
   const normUid = String(uid || '').trim().toLowerCase();
   const normEmail = String(email || '').trim().toLowerCase();
-  const customerMatchesAllowlist = allowlistConfigured
-    ? Boolean((normUid && allowlist.includes(normUid)) || (normEmail && allowlist.includes(normEmail)))
-    : true;
+  const hasAuthenticatedIdentity = Boolean(normUid || normEmail);
+  const customerMatchesAllowlist = !hasAuthenticatedIdentity
+    ? false
+    : allCustomersEnabled
+      ? true
+      : allowlistConfigured
+        ? Boolean(
+            (normUid && normUid !== '*' && allowlist.includes(normUid)) ||
+            (normEmail && normEmail !== '*' && allowlist.includes(normEmail))
+          )
+        : true;
   const authorizedForAutoActivation = isUserAuthorizedForAutoActivateNewOrders(uid, email);
   const orderSource = getSafeOrderSourceLabel(rawSource);
   const isManualBilling = rawSource === 'billing_page';
@@ -326,6 +361,8 @@ const evaluateAutoActivationDebugContext = (
   return {
     flagEnvPresent,
     flagEnabled,
+    allCustomersFlagEnvPresent,
+    allCustomersEnabled,
     allowlistEnvPresent,
     allowlistConfigured,
     allowlistEntryCount: allowlist.length,
@@ -338,13 +375,16 @@ const evaluateAutoActivationDebugContext = (
 
 const resolveAutoActivationSkipReason = (ctx: {
   flagEnabled: boolean;
+  allCustomersEnabled?: boolean;
   isManualBilling: boolean;
   allowlistConfigured: boolean;
   customerMatchesAllowlist: boolean;
 }): string => {
   if (!ctx.flagEnabled) return 'FLAG_DISABLED';
   if (ctx.isManualBilling) return 'MANUAL_BILLING_ORDER';
-  if (ctx.allowlistConfigured && !ctx.customerMatchesAllowlist) return 'ALLOWLIST_MISMATCH';
+  if (!ctx.allCustomersEnabled && ctx.allowlistConfigured && !ctx.customerMatchesAllowlist) {
+    return 'ALLOWLIST_MISMATCH';
+  }
   return 'NOT_AUTHORIZED';
 };
 
@@ -2421,6 +2461,7 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
     // or renamed duplicate image), hold automatic activation and preserve the order in the manual pending admin queue.
     let autoActivationResult: any = null;
     let autoActivationBlockedReason: string | null = null;
+    let autoActivationUncertain = false;
     if (autoActivateOrdersEnabled && !isManualBilling) {
       logAutoActivationDebug('auto_activation_entered', {
         endpoint: 'createOrder',
@@ -2500,6 +2541,7 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
             });
             autoActivationResult = await xuiService.provisionOrderClient(insertedOrder.id, undefined, {
               provisional: true,
+              customerUid: uid,
               dbClient,
             });
             const provisioningSucceeded = Boolean(autoActivationResult?.success && autoActivationResult?.vlessUrl);
@@ -2535,7 +2577,39 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
           }
         }
       } catch (autoErr: any) {
-        autoActivationBlockedReason = autoActivationBlockedReason || 'PROVISIONING_ERROR';
+        const errCode = String(autoErr?.code || '').trim();
+        const isProvisionalLimitBlocked =
+          errCode === 'UNRESOLVED_CUSTOMER_PROVISIONAL_ORDER' ||
+          errCode === 'CUSTOMER_PROVISIONAL_ORDER_IN_PROGRESS';
+        const isKnownFailClosedCode =
+          errCode === 'PROVISIONAL_LIMIT_LOCK_UNAVAILABLE' ||
+          errCode === 'PROVISIONAL_LIMIT_CHECK_FAILED' ||
+          errCode === 'CUSTOMER_PROVISIONAL_LOCK_LOST' ||
+          errCode === 'CUSTOMER_OWNERSHIP_MISMATCH' ||
+          errCode === 'CUSTOMER_UID_MISSING_OR_INVALID';
+        autoActivationUncertain = Boolean(
+          autoErr?.xuiUncertain === true || autoErr?.markLockUncertain === true
+        );
+        autoActivationBlockedReason =
+          autoActivationBlockedReason ||
+          (isProvisionalLimitBlocked
+            ? 'UNRESOLVED_PROVISIONAL_ORDER_LIMIT'
+            : isKnownFailClosedCode
+              ? errCode
+              : 'PROVISIONING_ERROR');
+        // Refresh persisted order row (read-only) so manual fallback never masks an uncertain or already-provisioned state.
+        try {
+          const { data: postErrOrder } = await dbClient
+            .from('orders')
+            .select('*')
+            .eq('id', insertedOrder.id)
+            .maybeSingle();
+          if (postErrOrder) {
+            insertedOrder = postErrOrder;
+          }
+        } catch (_refreshErr) {
+          // Non-fatal: preserve existing in-memory order snapshot without mutating DB
+        }
         logAutoActivationDebug('auto_activation_exception', {
           endpoint: 'createOrder',
           orderId: insertedOrder.order_id || null,
@@ -2544,7 +2618,7 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
           reason: autoActivationBlockedReason,
         });
         console.error(
-          `[RenewController] Provisional automatic VPN activation failed for order ${insertedOrder.id} (order preserved in pending queue for manual admin review):`,
+          `[RenewController] Provisional automatic VPN activation held/failed for order ${insertedOrder.id} (${autoActivationBlockedReason}; order preserved in pending queue for manual admin review):`,
           autoErr?.message || autoErr
         );
       }
@@ -2585,6 +2659,12 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
     }
 
     const isProvisionallyActive = Boolean(insertedOrder.vless_url && insertedOrder.client_uuid);
+    const persistedProvStatusLower = String(insertedOrder.provisioning_status || '').trim().toLowerCase();
+    const resolvedProvisioningStatus = isProvisionallyActive
+      ? (persistedProvStatusLower === 'completed' ? 'completed' : 'provisional')
+      : persistedProvStatusLower === 'uncertain' || autoActivationUncertain
+        ? 'uncertain'
+        : 'pending';
 
     const notificationData = {
       orderId: insertedOrder.order_id || generatedOrderId,
@@ -2610,7 +2690,7 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
       notes: paymentMetadata.notes || '',
       status: insertedOrder.payment_status || 'Pending Verification',
       provisional: isProvisionallyActive,
-      provisioningStatus: isProvisionallyActive ? 'provisional' : 'pending',
+      provisioningStatus: resolvedProvisioningStatus,
       autoActivationBlockedReason: autoActivationBlockedReason || undefined,
       clientUuid: insertedOrder.client_uuid || undefined,
       vlessUrl: insertedOrder.vless_url || undefined,
@@ -2742,13 +2822,15 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
     let resolvedExtra: any = {};
     let resolvedCustomerName = String(data.customerName || '').trim();
 
+    let notifyAutoActivationBlockedReason: string | null = null;
+    let notifyAutoActivationUncertain = false;
     if (data.orderDocId || data.orderId) {
       const dbClient = supabaseAdmin || supabase;
       const orderLookupCol = data.orderDocId ? 'id' : 'order_id';
       const orderLookupVal = data.orderDocId || data.orderId;
       const { data: existingOrder } = await dbClient
         .from('orders')
-        .select('id, order_id, customer_id, email, package_name, amount, payment_method, payment_status, status, slip_url')
+        .select('id, order_id, customer_id, email, package_name, amount, payment_method, payment_status, status, provisioning_status, slip_url, client_uuid, vless_url, subscription_url, expiry_date')
         .eq(orderLookupCol, orderLookupVal)
         .maybeSingle();
 
@@ -2826,6 +2908,7 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
               });
 
               if (!slipCheck.valid) {
+                notifyAutoActivationBlockedReason = slipCheck.code || 'SLIP_VERIFICATION_FAILED';
                 console.warn(
                   `[RenewController] createOrderNotification auto-activation held for ${existingOrder.id} (${slipCheck.code}): ${slipCheck.error}`
                 );
@@ -2856,6 +2939,7 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
                 });
 
                 if (!claimRes.claimed) {
+                  notifyAutoActivationBlockedReason = claimRes.conflictReason || claimRes.code || 'DUPLICATE_SLIP';
                   console.warn(
                     `[RenewController] createOrderNotification auto-activation held for ${existingOrder.id} (${claimRes.conflictReason || claimRes.code}): ${claimRes.error}`
                   );
@@ -2871,6 +2955,7 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
                   });
                   const autoProvRes = await xuiService.provisionOrderClient(existingOrder.id, undefined, {
                     provisional: true,
+                    customerUid: uid,
                     dbClient,
                   });
                   const provisioningSucceeded = Boolean(autoProvRes?.success && autoProvRes?.vlessUrl);
@@ -2895,14 +2980,48 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
                 }
               }
             } catch (autoErr: any) {
+              const errCode = String(autoErr?.code || '').trim();
+              const isProvisionalLimitBlocked =
+                errCode === 'UNRESOLVED_CUSTOMER_PROVISIONAL_ORDER' ||
+                errCode === 'CUSTOMER_PROVISIONAL_ORDER_IN_PROGRESS';
+              const isKnownFailClosedCode =
+                errCode === 'PROVISIONAL_LIMIT_LOCK_UNAVAILABLE' ||
+                errCode === 'PROVISIONAL_LIMIT_CHECK_FAILED' ||
+                errCode === 'CUSTOMER_PROVISIONAL_LOCK_LOST' ||
+                errCode === 'CUSTOMER_OWNERSHIP_MISMATCH' ||
+                errCode === 'CUSTOMER_UID_MISSING_OR_INVALID';
+              notifyAutoActivationUncertain = Boolean(
+                autoErr?.xuiUncertain === true || autoErr?.markLockUncertain === true
+              );
+              notifyAutoActivationBlockedReason =
+                notifyAutoActivationBlockedReason ||
+                (isProvisionalLimitBlocked
+                  ? 'UNRESOLVED_PROVISIONAL_ORDER_LIMIT'
+                  : isKnownFailClosedCode
+                    ? errCode
+                    : 'PROVISIONING_ERROR');
+              // Refresh persisted order row (read-only) so fallback never masks uncertain or already-provisioned states.
+              try {
+                const { data: postErrOrder } = await dbClient
+                  .from('orders')
+                  .select('id, order_id, customer_id, email, package_name, amount, payment_method, payment_status, status, provisioning_status, slip_url, client_uuid, vless_url, subscription_url, expiry_date')
+                  .eq('id', existingOrder.id)
+                  .maybeSingle();
+                if (postErrOrder) {
+                  resolvedOrderRow = postErrOrder;
+                }
+              } catch (_refreshErr) {}
               logAutoActivationDebug('auto_activation_exception', {
                 endpoint: 'createOrderNotification',
                 orderId: existingOrder.order_id || null,
                 enteredAutoActivationBlock: true,
                 errorName: String(autoErr?.name || 'Error').slice(0, 64),
-                reason: 'PROVISIONING_ERROR',
+                reason: notifyAutoActivationBlockedReason,
               });
-              console.error(`[RenewController] createOrderNotification provisional activation error for ${existingOrder.id}:`, autoErr?.message || autoErr);
+              console.error(
+                `[RenewController] createOrderNotification provisional activation held/failed for ${existingOrder.id} (${notifyAutoActivationBlockedReason}):`,
+                autoErr?.message || autoErr
+              );
             }
           } else {
             logAutoActivationDebug('auto_activation_skipped', {
@@ -2960,6 +3079,12 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
         : 'Bank Transfer (Commercial Bank - G.K Nimesha, Ganemulla)');
 
     const isProvisionallyActive = Boolean(resolvedOrderRow?.vless_url && resolvedOrderRow?.client_uuid);
+    const notifyPersistedProvStatusLower = String(resolvedOrderRow?.provisioning_status || '').trim().toLowerCase();
+    const notifyResolvedProvisioningStatus = isProvisionallyActive
+      ? (notifyPersistedProvStatusLower === 'completed' ? 'completed' : 'provisional')
+      : notifyPersistedProvStatusLower === 'uncertain' || notifyAutoActivationUncertain
+        ? 'uncertain'
+        : 'pending';
 
     const notificationData = {
       orderId: data.orderId || resolvedOrderRow?.order_id || resolvedOrderRow?.id || 'N/A',
@@ -2983,7 +3108,8 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
       notes: data.notes || resolvedExtra.notes || '',
       status: resolvedOrderRow?.payment_status || 'Pending Verification',
       provisional: isProvisionallyActive,
-      provisioningStatus: isProvisionallyActive ? 'provisional' : 'pending',
+      provisioningStatus: notifyResolvedProvisioningStatus,
+      autoActivationBlockedReason: notifyAutoActivationBlockedReason || undefined,
       clientUuid: resolvedOrderRow?.client_uuid || undefined,
       vlessUrl: resolvedOrderRow?.vless_url || undefined,
       expiryDate: resolvedOrderRow?.expiry_date || undefined,
@@ -3029,6 +3155,7 @@ export const createOrderNotification = async (req: AuthRequest, res: Response): 
     res.json({
       success: true,
       provisional: isProvisionallyActive,
+      autoActivationBlockedReason: notifyAutoActivationBlockedReason || null,
       vlessUrl: resolvedOrderRow?.vless_url || null,
       clientUuid: resolvedOrderRow?.client_uuid || null,
       expiryDate: resolvedOrderRow?.expiry_date || null,

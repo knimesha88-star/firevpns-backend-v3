@@ -3503,6 +3503,7 @@ const isMissingSchemaOrRpcError = (err: any): boolean => {
 
 export interface ProvisionOrderClientOptions {
   provisional?: boolean;
+  customerUid?: string | null;
   adminLabel?: string;
   dbClient?: any;
   requestApiFn?: typeof requestApi;
@@ -3512,6 +3513,152 @@ export interface ProvisionOrderClientOptions {
   heldOrderLockOwnerId?: string;
   skipSideEffects?: boolean;
   signal?: AbortSignal;
+}
+
+export const PROVISIONAL_NEW_ORDER_UNIQUE_INDEX_NAME =
+  'uq_vpn_entitlement_grants_active_provisional_new_order_per_user';
+
+export const UNRESOLVED_PROVISIONAL_GRANT_STATUSES = [
+  'provisioning',
+  'provisional',
+  'uncertain',
+  'revoke_failed',
+] as const;
+
+const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isProvisionalOrderLimitUniqueViolation(err: any): boolean {
+  if (!err) return false;
+  const code = String(err?.code || '').trim();
+  if (code !== '23505') return false;
+  const target = PROVISIONAL_NEW_ORDER_UNIQUE_INDEX_NAME.toLowerCase();
+  const constraint = String(err?.constraint || '').trim().toLowerCase();
+  const message = String(err?.message || '').toLowerCase();
+  const details = String(err?.details || '').toLowerCase();
+  const hint = String(err?.hint || '').toLowerCase();
+  return (
+    constraint === target ||
+    message.includes(target) ||
+    details.includes(target) ||
+    hint.includes(target)
+  );
+}
+
+/**
+ * Verifies that no unresolved ('provisioning', 'provisional', 'uncertain', 'revoke_failed')
+ * provisional new_order grant or unresolved provisional order exists for the verified customer UID.
+ * Always fails CLOSED if the customer UID is invalid or if any database query fails.
+ */
+export async function assertNoUnresolvedCustomerProvisionalOrderGrant(params: {
+  dbClient: any;
+  customerUid: string;
+  excludeOrderId?: string | null;
+}): Promise<void> {
+  const { dbClient, excludeOrderId } = params;
+  const cleanUid = String(params.customerUid || '').trim().toLowerCase();
+  const cleanExcludeOrderId = String(excludeOrderId || '').trim().toLowerCase();
+
+  if (!cleanUid || !STRICT_UUID_PATTERN.test(cleanUid)) {
+    const uidErr: any = new Error(
+      'Cannot evaluate provisional new purchase eligibility without a valid verified customer UID.'
+    );
+    uidErr.statusCode = 403;
+    uidErr.code = 'CUSTOMER_UID_MISSING_OR_INVALID';
+    uidErr.beforeExternalWrite = true;
+    uidErr.xuiUncertain = false;
+    throw uidErr;
+  }
+
+  if (!dbClient || typeof dbClient.from !== 'function') {
+    const dbErr: any = new Error(
+      'Database client unavailable while verifying unresolved provisional new purchases.'
+    );
+    dbErr.statusCode = 503;
+    dbErr.code = 'PROVISIONAL_LIMIT_CHECK_FAILED';
+    dbErr.beforeExternalWrite = true;
+    dbErr.xuiUncertain = false;
+    throw dbErr;
+  }
+
+  const { data: grants, error: grantErr } = await dbClient
+    .from('vpn_entitlement_grants')
+    .select('id, grant_type, source_id, order_id, user_id, client_uuid, status, provisional, created_at')
+    .eq('user_id', cleanUid)
+    .eq('grant_type', 'new_order')
+    .eq('provisional', true)
+    .in('status', [...UNRESOLVED_PROVISIONAL_GRANT_STATUSES]);
+
+  if (grantErr) {
+    const failErr: any = new Error(
+      `Failed to check unresolved provisional new purchase grants for customer ${cleanUid}: ${grantErr.message || String(grantErr)}`
+    );
+    failErr.statusCode = 503;
+    failErr.code = 'PROVISIONAL_LIMIT_CHECK_FAILED';
+    failErr.beforeExternalWrite = true;
+    failErr.xuiUncertain = false;
+    throw failErr;
+  }
+
+  const conflictingGrant = (grants || []).find((g: any) => {
+    const gSourceId = String(g?.source_id || '').trim().toLowerCase();
+    const gOrderId = String(g?.order_id || '').trim().toLowerCase();
+    if (cleanExcludeOrderId && (gSourceId === cleanExcludeOrderId || gOrderId === cleanExcludeOrderId)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (conflictingGrant) {
+    const conflictErr: any = new Error(
+      `Customer '${cleanUid}' already has an unresolved provisional new purchase (order=${conflictingGrant.order_id || conflictingGrant.source_id}, status=${conflictingGrant.status}). Additional orders require manual payment verification.`
+    );
+    conflictErr.statusCode = 409;
+    conflictErr.code = 'UNRESOLVED_CUSTOMER_PROVISIONAL_ORDER';
+    conflictErr.beforeExternalWrite = true;
+    conflictErr.xuiUncertain = false;
+    conflictErr.conflictingGrant = conflictingGrant;
+    throw conflictErr;
+  }
+
+  // Defense-in-depth check on public.orders for any unresolved provisional order not yet resolved
+  const { data: ordersRows, error: ordersErr } = await dbClient
+    .from('orders')
+    .select('id, order_id, customer_id, status, payment_status, provisioning_status')
+    .eq('customer_id', cleanUid)
+    .in('provisioning_status', ['provisional', 'uncertain', 'revoke_failed']);
+
+  if (ordersErr) {
+    const failErr: any = new Error(
+      `Failed to check unresolved provisional orders for customer ${cleanUid}: ${ordersErr.message || String(ordersErr)}`
+    );
+    failErr.statusCode = 503;
+    failErr.code = 'PROVISIONAL_LIMIT_CHECK_FAILED';
+    failErr.beforeExternalWrite = true;
+    failErr.xuiUncertain = false;
+    throw failErr;
+  }
+
+  const terminalOrderStatuses = new Set(['completed', 'active', 'approved', 'rejected', 'cancelled']);
+  const conflictingOrder = (ordersRows || []).find((o: any) => {
+    const oId = String(o?.id || '').trim().toLowerCase();
+    if (cleanExcludeOrderId && oId === cleanExcludeOrderId) {
+      return false;
+    }
+    const statusLower = String(o?.status || '').trim().toLowerCase();
+    return !terminalOrderStatuses.has(statusLower);
+  });
+
+  if (conflictingOrder) {
+    const conflictErr: any = new Error(
+      `Customer '${cleanUid}' already has an unresolved provisional order (${conflictingOrder.order_id || conflictingOrder.id}, provisioning_status=${conflictingOrder.provisioning_status}). Additional orders require manual payment verification.`
+    );
+    conflictErr.statusCode = 409;
+    conflictErr.code = 'UNRESOLVED_CUSTOMER_PROVISIONAL_ORDER';
+    conflictErr.beforeExternalWrite = true;
+    conflictErr.xuiUncertain = false;
+    conflictErr.conflictingOrder = conflictingOrder;
+    throw conflictErr;
+  }
 }
 
 export type DurableOperationType =
@@ -4128,7 +4275,13 @@ export const provisionOrderClient = async (
   let acquiredLockOwnerId = options?.heldOrderLockOwnerId || '';
   let ownsDurableLock = false;
   let xuiWriteAttempted = false;
+  let externalXuiWritePhaseEntered = false;
   let xuiWriteConfirmed = false;
+  let newlyInsertedProvisionalGrantId: string | null = null;
+  let priorGrantExisted = false;
+  let priorOrderHadUuid = false;
+  let prePersistedOrderUuid: string | null = null;
+  let targetOrderIdForCleanup: string | null = null;
   const dbClient = options?.dbClient || supabaseAdmin;
 
   try {
@@ -4277,6 +4430,8 @@ export const provisionOrderClient = async (
         throw new Error(`Authoritative entitlement ledger lookup failed: ${grantLookupErr?.message || grantLookupErr}`);
       }
     }
+    priorGrantExisted = Boolean(existingGrantRow);
+    targetOrderIdForCleanup = String(order.id || '');
 
     const rawStatusLower = String(order.status || '').toLowerCase().trim();
     const rawPayLower = String(order.payment_status || '').toLowerCase().trim();
@@ -4636,6 +4791,49 @@ export const provisionOrderClient = async (
   // Check if a prior interrupted attempt already persisted an intended client UUID in vpn_entitlement_grants or orders.client_uuid
   const priorIntendedUuid = String(existingGrantRow?.client_uuid || order.client_uuid || '').trim();
   const priorIntendedSubId = String(existingGrantRow?.sub_id || '').trim();
+  priorOrderHadUuid = Boolean(priorIntendedUuid || order.client_uuid);
+
+  // For automatic provisional activation, verify authenticated customer UID & cross-check order ownership BEFORE any 3X-UI reads/writes.
+  let verifiedProvisionalCustomerUid: string | null = null;
+  if (isProvisionalActivation) {
+    const orderCustomerUid = String(order.customer_id || '').trim().toLowerCase();
+    if (!orderCustomerUid || !STRICT_UUID_PATTERN.test(orderCustomerUid)) {
+      const uidErr: any = new Error(
+        `Provisional activation denied: order '${order.order_id || order.id}' does not have a valid customer_id UUID.`
+      );
+      uidErr.statusCode = 403;
+      uidErr.code = 'CUSTOMER_UID_MISSING_OR_INVALID';
+      uidErr.beforeExternalWrite = true;
+      uidErr.xuiUncertain = false;
+      throw uidErr;
+    }
+    if (options?.customerUid !== undefined) {
+      const callerCustomerUid = String(options.customerUid || '').trim().toLowerCase();
+      if (!callerCustomerUid || !STRICT_UUID_PATTERN.test(callerCustomerUid)) {
+        const callerErr: any = new Error(
+          'Provisional activation denied: verified authenticated customer UID is missing or invalid.'
+        );
+        callerErr.statusCode = 403;
+        callerErr.code = 'CUSTOMER_UID_MISSING_OR_INVALID';
+        callerErr.beforeExternalWrite = true;
+        callerErr.xuiUncertain = false;
+        throw callerErr;
+      }
+      if (callerCustomerUid !== orderCustomerUid) {
+        const ownErr: any = new Error(
+          `Provisional activation denied: authenticated customer UID does not match order '${order.order_id || order.id}' owner.`
+        );
+        ownErr.statusCode = 403;
+        ownErr.code = 'CUSTOMER_OWNERSHIP_MISMATCH';
+        ownErr.beforeExternalWrite = true;
+        ownErr.xuiUncertain = false;
+        throw ownErr;
+      }
+      verifiedProvisionalCustomerUid = callerCustomerUid;
+    } else {
+      verifiedProvisionalCustomerUid = orderCustomerUid;
+    }
+  }
 
   // Fetch all inbounds to search for an existing client in 3X-UI panel
   const allInbounds = await getInboundsCall();
@@ -4750,12 +4948,15 @@ export const provisionOrderClient = async (
   // Authoritative Pre-Persistence BEFORE calling 3X-UI:
   // Insert/update vpn_entitlement_grants with status='provisioning' (and NEVER mutate orders.payment_method).
   // Fail CLOSED for provisional activations so an untracked unpaid 3X-UI client can never be created.
+  // For provisional new purchases, serialize per verified customer UID using the durable PostgreSQL lock
+  // (customer_provisional_order:<uid>) and enforce max 1 unresolved provisional new purchase atomically
+  // BEFORE persisting the grant or calling 3X-UI.
   const prePersistNowIso = new Date().toISOString();
   const preGrantPayload = {
     grant_type: 'new_order',
     source_id: String(order.id),
     order_id: order.id,
-    user_id: validUserId,
+    user_id: isProvisionalActivation ? verifiedProvisionalCustomerUid : validUserId,
     user_email: accountEmail || order.email || '',
     vpn_account_id: existingAcc?.id || null,
     client_uuid: uuid,
@@ -4780,7 +4981,8 @@ export const provisionOrderClient = async (
 
   let authoritativeGrantId: string | null = existingGrantRow?.id || null;
   let grantTableAvailable = true;
-  {
+
+  const persistPreGrantRow = async (): Promise<void> => {
     let grantWriteErr: any = null;
     if (authoritativeGrantId) {
       const { error } = await dbClient
@@ -4795,10 +4997,25 @@ export const provisionOrderClient = async (
         .select('id')
         .maybeSingle();
       grantWriteErr = error;
-      if (insertedGrant?.id) authoritativeGrantId = insertedGrant.id;
+      if (insertedGrant?.id) {
+        authoritativeGrantId = insertedGrant.id;
+        if (isProvisionalActivation && !priorGrantExisted) {
+          newlyInsertedProvisionalGrantId = insertedGrant.id;
+        }
+      }
     }
 
     if (grantWriteErr) {
+      if (isProvisionalActivation && isProvisionalOrderLimitUniqueViolation(grantWriteErr)) {
+        const limitErr: any = new Error(
+          `Customer '${verifiedProvisionalCustomerUid}' already has an unresolved provisional new purchase (enforced by ${PROVISIONAL_NEW_ORDER_UNIQUE_INDEX_NAME}).`
+        );
+        limitErr.statusCode = 409;
+        limitErr.code = 'UNRESOLVED_CUSTOMER_PROVISIONAL_ORDER';
+        limitErr.beforeExternalWrite = true;
+        limitErr.xuiUncertain = false;
+        throw limitErr;
+      }
       if (isMissingSchemaOrRpcError(grantWriteErr) && !isProvisionalActivation && !isAutoActivateNewOrdersFlagEnabled()) {
         grantTableAvailable = false;
         console.warn('[3X-UI Provisioning] vpn_entitlement_grants table not migrated yet (legacy manual approval mode, flag=false).');
@@ -4806,6 +5023,98 @@ export const provisionOrderClient = async (
         throw new Error(`Failed to pre-persist authoritative vpn_entitlement_grants record before 3X-UI call: ${grantWriteErr.message || JSON.stringify(grantWriteErr)}`);
       }
     }
+  };
+
+  if (isProvisionalActivation) {
+    const customerLockKey = `customer_provisional_order:${verifiedProvisionalCustomerUid}`;
+    const customerLockRes = await acquireDurableProvisioningOperationLock({
+      dbClient,
+      operationKey: customerLockKey,
+      operationType: 'auto_order',
+      targetId: String(verifiedProvisionalCustomerUid),
+      clientUuid: uuid,
+      leaseSeconds: 30,
+      staleGraceSeconds: 35,
+      metadata: {
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        provisional: true,
+      },
+      requireDurableLock: true,
+      allowUncertainRecovery: true,
+    });
+
+    if (!customerLockRes.acquired) {
+      const isBusyContention =
+        customerLockRes.failureKind === 'active_lock' ||
+        customerLockRes.failureKind === 'uncertain_lock';
+      const lockErr: any = new Error(
+        isBusyContention
+          ? `Another provisional new purchase check is already in progress for customer '${verifiedProvisionalCustomerUid}'. Falling back to manual payment verification.`
+          : customerLockRes.error || `Failed to acquire durable customer provisional purchase lock for '${verifiedProvisionalCustomerUid}'.`
+      );
+      lockErr.statusCode = isBusyContention ? 409 : 503;
+      lockErr.code = isBusyContention
+        ? 'CUSTOMER_PROVISIONAL_ORDER_IN_PROGRESS'
+        : 'PROVISIONAL_LIMIT_LOCK_UNAVAILABLE';
+      lockErr.beforeExternalWrite = true;
+      lockErr.xuiUncertain = false;
+      throw lockErr;
+    }
+
+    let customerLockOutcome: 'completed' | 'failed' = 'failed';
+    let customerLockError: string | null = null;
+    let customerLockOwnershipLost = false;
+
+    try {
+      await assertNoUnresolvedCustomerProvisionalOrderGrant({
+        dbClient,
+        customerUid: String(verifiedProvisionalCustomerUid),
+        excludeOrderId: String(order.id),
+      });
+
+      // Fencing verification immediately before inserting the provisional grant:
+      // ensure BOTH the order lock and the per-customer provisional lock are still actively held.
+      await assertOrderLockStillHeld('before_external_write');
+      const customerLockStillValid = await renewDurableProvisioningOperationLock({
+        dbClient,
+        operationKey: customerLockKey,
+        lockOwnerId: customerLockRes.lockOwnerId,
+        leaseSeconds: 30,
+      });
+      if (!customerLockStillValid) {
+        customerLockOwnershipLost = true;
+        const fenceErr: any = new Error(
+          `Lost durable customer provisional lock '${customerLockKey}' before grant insertion; aborting to prevent concurrent provisional activation.`
+        );
+        fenceErr.statusCode = 409;
+        fenceErr.code = 'CUSTOMER_PROVISIONAL_LOCK_LOST';
+        fenceErr.beforeExternalWrite = true;
+        fenceErr.xuiUncertain = false;
+        throw fenceErr;
+      }
+
+      await persistPreGrantRow();
+      customerLockOutcome = 'completed';
+    } catch (custErr: any) {
+      customerLockError = custErr?.message || String(custErr);
+      customerLockOutcome =
+        custErr?.code === 'UNRESOLVED_CUSTOMER_PROVISIONAL_ORDER' ? 'completed' : 'failed';
+      throw custErr;
+    } finally {
+      if (customerLockRes.tableAvailable && !customerLockOwnershipLost) {
+        await finalizeDurableProvisioningOperationLock({
+          dbClient,
+          operationKey: customerLockKey,
+          lockOwnerId: customerLockRes.lockOwnerId,
+          status: customerLockOutcome,
+          clientUuid: uuid,
+          errorMessage: customerLockError,
+        });
+      }
+    }
+  } else {
+    await persistPreGrantRow();
   }
 
   // Persist client_uuid on orders before 3X-UI call (without modifying payment_method)
@@ -4818,6 +5127,9 @@ export const provisionOrderClient = async (
     .eq('id', order.id);
   if (preOrderUuidErr && isProvisionalActivation) {
     throw new Error(`Failed to pre-persist client_uuid on orders before 3X-UI call: ${preOrderUuidErr.message}`);
+  }
+  if (!preOrderUuidErr && isProvisionalActivation && !priorOrderHadUuid) {
+    prePersistedOrderUuid = uuid;
   }
 
   // Let's ensure if existingAcc is null, we fetch any existing account with the same UUID to prevent duplicate key constraint violation.
@@ -4988,6 +5300,7 @@ export const provisionOrderClient = async (
         if (matchedExistingClient?.email) remark = String(matchedExistingClient.email);
         if (Number(matchedExistingClient?.expiryTime || 0) > 0) expiryMs = Number(matchedExistingClient.expiryTime);
         if (matchedExistingClient?.totalGB !== undefined) totalBytes = Number(matchedExistingClient.totalGB);
+        externalXuiWritePhaseEntered = true;
         xuiWriteConfirmed = true;
         return;
       }
@@ -5117,6 +5430,7 @@ export const provisionOrderClient = async (
 
       await verifyLocksBeforeExternalMutation();
 
+      externalXuiWritePhaseEntered = true;
       xuiWriteAttempted = true;
       let updateRes: any = null;
       let explicitPanelErr: any = null;
@@ -5581,15 +5895,114 @@ export const provisionOrderClient = async (
     vpnAccountId
   };
   } catch (err: any) {
-    if (ownsDurableLock && durableOperationKey && acquiredLockOwnerId) {
-      const isUncertainOutcome = Boolean(
-        err?.xuiUncertain === true ||
-        err?.markLockUncertain === true ||
-        (xuiWriteAttempted &&
+    const isUncertainOutcome = Boolean(
+      err?.xuiUncertain === true ||
+      err?.markLockUncertain === true ||
+      (xuiWriteAttempted &&
+        !xuiWriteConfirmed &&
+        err?.beforeExternalWrite !== true &&
+        err?.xuiUncertain !== false)
+    );
+
+    // Safe cleanup / uncertain preservation for a newly pre-persisted provisional new_order grant:
+    // 1. NEVER delete an existing grant belonging to another request/attempt (only newlyInsertedProvisionalGrantId).
+    // 2. NEVER rely solely on err.beforeExternalWrite — positively establish absence of external 3X-UI writes.
+    // 3. Verify active order lock ownership before mutating/cleaning up any DB rows so an expired worker cannot interfere.
+    if (isProvisionalActivation && newlyInsertedProvisionalGrantId && targetOrderIdForCleanup) {
+      const canMutateOwnedOrderRows =
+        ownsDurableLock && durableOperationKey && acquiredLockOwnerId
+          ? await renewDurableProvisioningOperationLock({
+              dbClient,
+              operationKey: durableOperationKey,
+              lockOwnerId: acquiredLockOwnerId,
+              leaseSeconds: DEFAULT_LOCK_LEASE_SECONDS,
+            })
+          : false;
+
+      if (canMutateOwnedOrderRows) {
+        const positivelyNoExternalWrite =
+          !xuiWriteAttempted &&
+          !externalXuiWritePhaseEntered &&
           !xuiWriteConfirmed &&
-          err?.beforeExternalWrite !== true &&
-          err?.xuiUncertain !== false)
-      );
+          !isUncertainOutcome &&
+          err?.xuiUncertain !== true &&
+          err?.markLockUncertain !== true &&
+          !priorGrantExisted &&
+          !priorOrderHadUuid;
+
+        if (positivelyNoExternalWrite) {
+          try {
+            const { error: cleanupGrantErr } = await dbClient
+              .from('vpn_entitlement_grants')
+              .delete()
+              .eq('id', newlyInsertedProvisionalGrantId)
+              .eq('grant_type', 'new_order')
+              .eq('source_id', targetOrderIdForCleanup)
+              .eq('provisional', true)
+              .eq('status', 'provisioning');
+
+            if (cleanupGrantErr) {
+              console.error(
+                `[3X-UI Provisioning] Failed to clean up pre-external-write provisional grant ${newlyInsertedProvisionalGrantId}:`,
+                cleanupGrantErr.message || cleanupGrantErr
+              );
+              err.provisionalGrantCleanupFailed = true;
+            } else if (prePersistedOrderUuid) {
+              // Clear pre-persisted client_uuid ONLY while order is still untouched pending without vless_url
+              try {
+                await dbClient
+                  .from('orders')
+                  .update({
+                    client_uuid: null,
+                    updated_at: new Date().toISOString(),
+                  })
+                  .eq('id', targetOrderIdForCleanup)
+                  .eq('client_uuid', prePersistedOrderUuid)
+                  .eq('provisioning_status', 'pending')
+                  .is('vless_url', null);
+              } catch (_ordClrErr) {
+                // Non-fatal: grant cleanup already succeeded
+              }
+            }
+          } catch (cleanupEx: any) {
+            console.error(
+              `[3X-UI Provisioning] Exception cleaning up pre-external-write provisional grant ${newlyInsertedProvisionalGrantId}:`,
+              cleanupEx?.message || cleanupEx
+            );
+            err.provisionalGrantCleanupFailed = true;
+          }
+        } else if (isUncertainOutcome || xuiWriteAttempted || externalXuiWritePhaseEntered) {
+          // External 3X-UI write phase was entered or outcome is uncertain:
+          // NEVER delete the grant; transition still-'provisioning' grant & still-'pending' order to 'uncertain'
+          // without overwriting already-'provisional' or 'completed' states.
+          const errNowIso = new Date().toISOString();
+          const errText = err?.message || String(err);
+          try {
+            await dbClient
+              .from('vpn_entitlement_grants')
+              .update({
+                status: 'uncertain',
+                last_error: errText,
+                updated_at: errNowIso,
+              })
+              .eq('id', newlyInsertedProvisionalGrantId)
+              .eq('status', 'provisioning');
+          } catch (_gUncErr) {}
+          try {
+            await dbClient
+              .from('orders')
+              .update({
+                provisioning_status: 'uncertain',
+                updated_at: errNowIso,
+              })
+              .eq('id', targetOrderIdForCleanup)
+              .eq('provisioning_status', 'pending');
+          } catch (_oUncErr) {}
+        }
+      }
+    }
+
+    if (ownsDurableLock && durableOperationKey && acquiredLockOwnerId) {
       await finalizeDurableProvisioningOperationLock({
         dbClient,
         operationKey: durableOperationKey,
