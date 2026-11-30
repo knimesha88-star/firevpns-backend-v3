@@ -25,7 +25,8 @@ var init_supabase = __esm({
     verifiedServiceRoleCache = /* @__PURE__ */ new WeakMap();
     inFlightServiceRoleVerifications = /* @__PURE__ */ new WeakMap();
     tagClient = (client, marker) => {
-      if (!client || typeof client !== "object") return;
+      if (!client || typeof client !== "object")
+        return;
       try {
         Object.defineProperty(client, marker, {
           value: true,
@@ -59,18 +60,22 @@ var init_supabase = __esm({
     };
     isValidServiceRoleKey = (candidate, knownPublicKeys = [], nowMs = Date.now()) => {
       const key = String(candidate || "").trim();
-      if (!key || key.length < 20) return false;
-      if (key.startsWith("sb_publishable_")) return false;
+      if (!key || key.length < 20)
+        return false;
+      if (key.startsWith("sb_publishable_"))
+        return false;
       const normalizedPublicKeys = new Set(
         [DEFAULT_PUBLIC_ANON_KEY, ...knownPublicKeys].map((k) => String(k || "").trim()).filter(Boolean)
       );
-      if (normalizedPublicKeys.has(key)) return false;
+      if (normalizedPublicKeys.has(key))
+        return false;
       if (key.startsWith("sb_secret_")) {
         return key.length >= 24;
       }
       if (key.includes(".")) {
         const payload = decodeJwtPayload(key);
-        if (!payload) return false;
+        if (!payload)
+          return false;
         if (String(payload.role || "").toLowerCase().trim() !== "service_role") {
           return false;
         }
@@ -84,7 +89,8 @@ var init_supabase = __esm({
       return false;
     };
     isRealSupabaseClientShape = (client) => {
-      if (!client || typeof client !== "object") return false;
+      if (!client || typeof client !== "object")
+        return false;
       return "supabaseUrl" in client || "supabaseKey" in client || "rest" in client;
     };
     createUnavailableServiceRoleClient = () => {
@@ -100,7 +106,8 @@ var init_supabase = __esm({
           {},
           {
             get(_target, prop) {
-              if (prop === SERVICE_ROLE_UNAVAILABLE_MARKER) return true;
+              if (prop === SERVICE_ROLE_UNAVAILABLE_MARKER)
+                return true;
               if (prop === "then") {
                 return (resolve) => Promise.resolve(unavailableResponse).then(resolve);
               }
@@ -117,7 +124,8 @@ var init_supabase = __esm({
         {},
         {
           get(_target, prop) {
-            if (prop === SERVICE_ROLE_UNAVAILABLE_MARKER) return true;
+            if (prop === SERVICE_ROLE_UNAVAILABLE_MARKER)
+              return true;
             return async () => unavailableResponse;
           }
         }
@@ -150,15 +158,21 @@ var init_supabase = __esm({
       return unavailableClient;
     };
     isServiceRoleClientAvailable = (client = supabaseAdmin) => {
-      if (!client || typeof client !== "object") return false;
-      if (client[SERVICE_ROLE_UNAVAILABLE_MARKER] === true) return false;
-      if (client[PUBLIC_OR_SCOPED_CLIENT_MARKER] === true) return false;
-      if (client[SERVICE_ROLE_CLIENT_MARKER] === true) return true;
-      if (isRealSupabaseClientShape(client)) return false;
+      if (!client || typeof client !== "object")
+        return false;
+      if (client[SERVICE_ROLE_UNAVAILABLE_MARKER] === true)
+        return false;
+      if (client[PUBLIC_OR_SCOPED_CLIENT_MARKER] === true)
+        return false;
+      if (client[SERVICE_ROLE_CLIENT_MARKER] === true)
+        return true;
+      if (isRealSupabaseClientShape(client))
+        return false;
       return typeof client.from === "function";
     };
     isMissingRpcError = (error) => {
-      if (!error) return false;
+      if (!error)
+        return false;
       const code = String(error.code || "").toUpperCase().trim();
       const msg = String(error.message || "").toLowerCase();
       return code === "PGRST202" || code === "42883" || msg.includes("could not find the function") || msg.includes("function") && msg.includes("does not exist");
@@ -384,40 +398,48 @@ var init_emailTemplates = __esm({
       return `<span class="badge badge-${variant}">${escapeHtml(text)}</span>`;
     };
     renderInfoBox = (rows) => {
-      if (!rows || rows.length === 0) return "";
+      if (!rows || rows.length === 0)
+        return "";
       const rowsHtml = rows.filter((row) => row.value !== void 0 && row.value !== null && String(row.value).trim() !== "").map((row) => {
         let valueStyle = "";
-        if (row.tone === "danger") valueStyle = ' style="color: #f87171;"';
-        else if (row.tone === "success") valueStyle = ' style="color: #4ade80;"';
-        else if (row.tone === "warning") valueStyle = ' style="color: #fbbf24;"';
+        if (row.tone === "danger")
+          valueStyle = ' style="color: #f87171;"';
+        else if (row.tone === "success")
+          valueStyle = ' style="color: #4ade80;"';
+        else if (row.tone === "warning")
+          valueStyle = ' style="color: #fbbf24;"';
         return `
       <div class="info-row">
         <span class="info-label">${escapeHtml(row.label)}</span>
         <span class="info-value"${valueStyle}>${escapeHtml(row.value)}</span>
       </div>`;
       }).join("");
-      if (!rowsHtml) return "";
+      if (!rowsHtml)
+        return "";
       return `
     <div class="info-box">
       ${rowsHtml}
     </div>`;
     };
     renderCodeBlock = (block) => {
-      if (!block || !block.code) return "";
+      if (!block || !block.code)
+        return "";
       return `
     ${block.title ? `<h3>${escapeHtml(block.title)}</h3>` : ""}
     ${block.description ? `<p>${escapeHtml(block.description)}</p>` : ""}
     <div class="code-box">${escapeHtml(block.code)}</div>`;
     };
     renderMessageBox = (message) => {
-      if (!message) return "";
+      if (!message)
+        return "";
       return `
     <div class="info-box">
       <div style="color: #e2e8f0; font-size: 15px; line-height: 1.6; white-space: pre-wrap;">${escapeHtml(message)}</div>
     </div>`;
     };
     renderCtaButton = (cta) => {
-      if (!cta || !cta.url || !cta.label) return "";
+      if (!cta || !cta.url || !cta.label)
+        return "";
       return `
     <div style="text-align: center; margin: 24px 0 8px;">
       <a href="${escapeHtml(cta.url)}" class="btn" target="_blank" rel="noopener noreferrer">${escapeHtml(cta.label)}</a>
@@ -1280,7 +1302,8 @@ var init_emailService = __esm({
       }
     };
     checkEmailAlreadySent = async (eventType, referenceId, recipientEmail) => {
-      if (!referenceId) return false;
+      if (!referenceId)
+        return false;
       const dedupKey = `${eventType.toLowerCase()}:${referenceId}`;
       const recentTs = recentSentEmailKeys.get(dedupKey);
       if (recentTs && Date.now() - recentTs < RECENT_SENT_TTL_MS) {
@@ -1369,7 +1392,8 @@ var init_emailService = __esm({
         }
       }
       const finalizeDispatch = async (status, providerMessageId, errorMessage) => {
-        if (!dispatchId || !dbClient) return;
+        if (!dispatchId || !dbClient)
+          return;
         try {
           await dbClient.from("notification_dispatches").update({
             status,
@@ -1768,7 +1792,8 @@ var init_notificationService = __esm({
       }
     };
     checkAndCreateExpiryNotifications = async (userId, userEmail) => {
-      if (!userId && !userEmail) return;
+      if (!userId && !userEmail)
+        return;
       console.log(
         `[NotificationService] Checking expiry notifications for: ${userId}`
       );
@@ -1787,9 +1812,11 @@ var init_notificationService = __esm({
           );
           return;
         }
-        if (!configs || configs.length === 0) return;
+        if (!configs || configs.length === 0)
+          return;
         const targetUserId = userId;
-        if (!targetUserId) return;
+        if (!targetUserId)
+          return;
         const { data: existingNotifs, error: notifErr } = await supabaseAdmin.from("notifications").select("id, user_id, title, message, type, is_read, created_at").eq("user_id", targetUserId);
         if (notifErr) {
           console.warn(
@@ -1811,14 +1838,16 @@ var init_notificationService = __esm({
         }
         for (const cfg of configs) {
           const expVal = cfg.expiry_date || cfg.expiry_time || cfg.expiryDate || cfg.expiryTime;
-          if (!expVal) continue;
+          if (!expVal)
+            continue;
           let expMs = null;
           if (typeof expVal === "number") {
             expMs = expVal < 1e10 ? expVal * 1e3 : expVal;
           } else {
             expMs = new Date(expVal).getTime();
           }
-          if (!expMs || isNaN(expMs)) continue;
+          if (!expMs || isNaN(expMs))
+            continue;
           const cfgUpdatedMs = cfg.updated_at ? new Date(cfg.updated_at).getTime() : cfg.created_at ? new Date(cfg.created_at).getTime() : 0;
           if (userDeletedAt > 0 && (!cfgUpdatedMs || cfgUpdatedMs <= userDeletedAt)) {
             continue;
@@ -1849,7 +1878,8 @@ var init_notificationService = __esm({
             targetTitle = "VPN Expired";
             targetMessage = `Your VPN configuration "${vpnName}" has expired. Renew now to restore high-speed access.`;
           }
-          if (!targetType) continue;
+          if (!targetType)
+            continue;
           const alreadyExists = existingNotifList.some((n) => {
             const matchType = n.type === targetType;
             const matchName = Boolean(
@@ -1857,7 +1887,8 @@ var init_notificationService = __esm({
             );
             return matchType && matchName;
           });
-          if (alreadyExists) continue;
+          if (alreadyExists)
+            continue;
           const created = await createCustomerNotification({
             userId: targetUserId,
             userEmail: userEmail || "",
@@ -1919,13 +1950,15 @@ var init_notificationService = __esm({
       lastScheduledExpiryCheckAt = now;
       try {
         const { data: configs } = await supabaseAdmin.from("vpn_configs").select("customer_uid").not("customer_uid", "is", null);
-        if (!configs || configs.length === 0) return;
+        if (!configs || configs.length === 0)
+          return;
         const uniqueUserIds = Array.from(
           new Set(
             configs.map((c) => String(c.customer_uid || "").trim()).filter((id) => id && !["N/A", "null", "undefined"].includes(id))
           )
         );
-        if (uniqueUserIds.length === 0) return;
+        if (uniqueUserIds.length === 0)
+          return;
         const { data: profiles } = await supabaseAdmin.from("profiles").select("id, email").in("id", uniqueUserIds);
         const emailMap = /* @__PURE__ */ new Map();
         (profiles || []).forEach((p) => {
@@ -2084,12 +2117,18 @@ var init_authMiddleware = __esm({
     };
     getLiveAuthVerification = (req, expectedToken, expectedAuthClient, nowMs = Date.now()) => {
       const entry = liveAuthVerificationByRequest.get(req);
-      if (!entry) return null;
-      if (entry.token !== expectedToken) return null;
-      if (entry.authClient !== expectedAuthClient) return null;
-      if (nowMs - entry.verifiedAtMs > LIVE_VERIFICATION_REQUEST_WINDOW_MS) return null;
-      if (entry.jwtExpMs !== null && entry.jwtExpMs <= nowMs) return null;
-      if (!entry.userId) return null;
+      if (!entry)
+        return null;
+      if (entry.token !== expectedToken)
+        return null;
+      if (entry.authClient !== expectedAuthClient)
+        return null;
+      if (nowMs - entry.verifiedAtMs > LIVE_VERIFICATION_REQUEST_WINDOW_MS)
+        return null;
+      if (entry.jwtExpMs !== null && entry.jwtExpMs <= nowMs)
+        return null;
+      if (!entry.userId)
+        return null;
       return { userId: entry.userId, email: entry.email };
     };
     isPrivilegedRole = (role) => {
@@ -2099,7 +2138,8 @@ var init_authMiddleware = __esm({
     getJwtExpirationMs = (token) => {
       try {
         const parts = token.split(".");
-        if (parts.length !== 3) return null;
+        if (parts.length !== 3)
+          return null;
         const payloadB64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
         const padLen = (4 - payloadB64.length % 4) % 4;
         const decoded = Buffer.from(payloadB64 + "=".repeat(padLen), "base64").toString("utf8");
@@ -2124,7 +2164,8 @@ var init_authMiddleware = __esm({
       return token;
     };
     resolveUserRoleFromDb = async (uid, adminDb = supabaseAdmin) => {
-      if (!uid || !isServiceRoleClientAvailable(adminDb)) return "customer";
+      if (!uid || !isServiceRoleClientAvailable(adminDb))
+        return "customer";
       try {
         const { data: profileData, error } = await adminDb.from("profiles").select("role").eq("id", uid).maybeSingle();
         if (error || !profileData?.role) {
@@ -2138,7 +2179,8 @@ var init_authMiddleware = __esm({
       }
     };
     isUserAdminInDb = async (uid, adminDb = supabaseAdmin) => {
-      if (!uid) return false;
+      if (!uid)
+        return false;
       const role = await resolveUserRoleFromDb(uid, adminDb);
       return isPrivilegedRole(role);
     };
@@ -2274,7 +2316,8 @@ var init_adminService = __esm({
         }));
       }
       const { data: users } = await supabase.from("users").select("*");
-      if (!users) return [];
+      if (!users)
+        return [];
       return users.map((item) => ({ id: item.id || item.uid, ...item }));
     };
   }
@@ -2320,16 +2363,19 @@ import fs from "fs";
 import path from "path";
 import crypto2 from "crypto";
 function normalizePackageSlug(input) {
-  if (!input) return "";
+  if (!input)
+    return "";
   return String(input).trim().toLowerCase().replace(/[\s-]+/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "");
 }
 function stripPackageSuffix(slug) {
   return slug.replace(/_(package|media)$/i, "");
 }
 function findCanonicalPackage(idOrName, customPackages) {
-  if (!idOrName) return void 0;
+  if (!idOrName)
+    return void 0;
   const raw = String(idOrName).trim().toLowerCase();
-  if (!raw || raw === "*" || raw === "all" || raw === "all_packages") return void 0;
+  if (!raw || raw === "*" || raw === "all" || raw === "all_packages")
+    return void 0;
   const slug = normalizePackageSlug(raw);
   const strippedSlug = stripPackageSuffix(slug);
   const searchList = [
@@ -2338,9 +2384,12 @@ function findCanonicalPackage(idOrName, customPackages) {
     ...customPackages || []
   ];
   for (const pkg of searchList) {
-    if (pkg.id.toLowerCase() === raw || pkg.id.toLowerCase() === slug) return pkg;
-    if (pkg.templateId && pkg.templateId.toLowerCase() === raw) return pkg;
-    if (pkg.name.toLowerCase() === raw || normalizePackageSlug(pkg.name) === slug) return pkg;
+    if (pkg.id.toLowerCase() === raw || pkg.id.toLowerCase() === slug)
+      return pkg;
+    if (pkg.templateId && pkg.templateId.toLowerCase() === raw)
+      return pkg;
+    if (pkg.name.toLowerCase() === raw || normalizePackageSlug(pkg.name) === slug)
+      return pkg;
     if (pkg.aliases?.some(
       (a) => a.toLowerCase() === raw || normalizePackageSlug(a) === slug
     )) {
@@ -2357,20 +2406,25 @@ function findCanonicalPackage(idOrName, customPackages) {
   return void 0;
 }
 function resolveCanonicalPackageId(idOrName) {
-  if (!idOrName) return "";
+  if (!idOrName)
+    return "";
   const raw = String(idOrName).trim();
   const lower = raw.toLowerCase();
-  if (lower === "*" || lower === "all" || lower === "all_packages") return "*";
+  if (lower === "*" || lower === "all" || lower === "all_packages")
+    return "*";
   const matched = findCanonicalPackage(raw);
-  if (matched) return matched.id;
+  if (matched)
+    return matched.id;
   return raw;
 }
 function getAllIdentifiersForPackage(packageId, packageName, extraIds) {
   const identifiers = /* @__PURE__ */ new Set();
   const addCandidate = (val) => {
-    if (!val) return;
+    if (!val)
+      return;
     const raw = String(val).trim().toLowerCase();
-    if (!raw) return;
+    if (!raw)
+      return;
     identifiers.add(raw);
     const slug = normalizePackageSlug(raw);
     if (slug) {
@@ -2414,8 +2468,10 @@ function invalidatePricingCache() {
   cachedPlanPricing = null;
 }
 function getDbClient(authToken) {
-  if (supabaseAdmin) return supabaseAdmin;
-  if (authToken) return getAuthenticatedSupabase(authToken);
+  if (supabaseAdmin)
+    return supabaseAdmin;
+  if (authToken)
+    return getAuthenticatedSupabase(authToken);
   return supabase;
 }
 async function getLivePlanPricing(forceRefresh = false, authToken) {
@@ -2548,16 +2604,20 @@ function getTierBasePrice(tierKey, pricing, pkgId) {
       return Math.round(Number(pricing.packagePrices[canonical]));
     }
   }
-  if (tierKey === "routerUnlimited") return pricing.routerUnlimited;
-  if (tierKey === "simUnlimited") return pricing.simUnlimited;
+  if (tierKey === "routerUnlimited")
+    return pricing.routerUnlimited;
+  if (tierKey === "simUnlimited")
+    return pricing.simUnlimited;
   return pricing.sim100;
 }
 function readLocalDiscounts() {
   try {
-    if (!fs.existsSync(DISCOUNTS_FILE)) return [];
+    if (!fs.existsSync(DISCOUNTS_FILE))
+      return [];
     const raw = fs.readFileSync(DISCOUNTS_FILE, "utf-8");
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed.map(normalizeDiscountRow);
+    if (Array.isArray(parsed))
+      return parsed.map(normalizeDiscountRow);
     return [];
   } catch (err) {
     console.warn("[DiscountService] Failed to read local discounts.json:", err);
@@ -2705,7 +2765,8 @@ function discountAppliesToPackage(discount, packageId, packageName, extraIds) {
     return true;
   }
   const targetIdentifiers = getAllIdentifiersForPackage(packageId, packageName, extraIds);
-  if (targetIdentifiers.size === 0) return false;
+  if (targetIdentifiers.size === 0)
+    return false;
   const normalizedDiscountIds = normalizeDiscountPackageIds(discount.package_ids);
   for (const rawDiscountPkgId of [...discount.package_ids, ...normalizedDiscountIds]) {
     const discountIdentifiers = getAllIdentifiersForPackage(rawDiscountPkgId, rawDiscountPkgId);
@@ -2733,7 +2794,8 @@ async function getAllAvailablePackages(authToken, forceRefreshPricing = false) {
     if (!error && Array.isArray(data)) {
       for (const row of data) {
         const rawName = String(row.package_name || row.name || "").trim();
-        if (!rawName) continue;
+        if (!rawName)
+          continue;
         const rowId = String(row.id || "").trim();
         const isEnabled = row.enabled !== false && row.is_active !== false;
         const matchedCanonical = findCanonicalPackage(rowId) || findCanonicalPackage(rawName);
@@ -2902,13 +2964,17 @@ async function validateDiscountPayload(payload, existingDiscounts, excludeDiscou
     const candidateIsCurrentlyOrFutureActive = computeDiscountStatus(candidateRecord, nowMs) !== "Expired";
     if (candidateIsCurrentlyOrFutureActive) {
       for (const existing of existingDiscounts) {
-        if (excludeDiscountId && existing.id === excludeDiscountId) continue;
-        if (!existing.is_active) continue;
+        if (excludeDiscountId && existing.id === excludeDiscountId)
+          continue;
+        if (!existing.is_active)
+          continue;
         const existingStatus = computeDiscountStatus(existing, nowMs);
-        if (existingStatus === "Expired" || existingStatus === "Disabled") continue;
+        if (existingStatus === "Expired" || existingStatus === "Disabled")
+          continue;
         const existingIsAll = isAllPackagesDiscount(existing);
         const overlappingPkgId = isAllTarget ? existing.package_ids[0] : existingIsAll ? packageIds[0] : packageIds.find((pkgId) => discountAppliesToPackage(existing, pkgId, pkgId));
-        if (!overlappingPkgId) continue;
+        if (!overlappingPkgId)
+          continue;
         const candStart = startMs ?? -Infinity;
         const candEnd = endMs ?? Infinity;
         const existStart = existing.start_date ? new Date(existing.start_date).getTime() : -Infinity;
@@ -3032,9 +3098,11 @@ function parseDurationMonths(duration) {
     "6 Months": 6,
     "12 Months": 12
   };
-  if (durationMap[norm]) return durationMap[norm];
+  if (durationMap[norm])
+    return durationMap[norm];
   const parsedInt = parseInt(norm, 10);
-  if (Number.isFinite(parsedInt) && parsedInt > 0) return parsedInt;
+  if (Number.isFinite(parsedInt) && parsedInt > 0)
+    return parsedInt;
   return 1;
 }
 function getBaseOriginalPriceWithConfig(pricing, params) {
@@ -3543,8 +3611,10 @@ import fs2 from "fs";
 import path2 from "path";
 import crypto3 from "crypto";
 function getDbClient2(authToken) {
-  if (authToken) return getAuthenticatedSupabase(authToken);
-  if (supabaseAdmin) return supabaseAdmin;
+  if (authToken)
+    return getAuthenticatedSupabase(authToken);
+  if (supabaseAdmin)
+    return supabaseAdmin;
   return supabase;
 }
 function normalizeSpecialOfferDuration(raw) {
@@ -3603,8 +3673,10 @@ function isSpecialOfferActiveAndVisible(offer, nowMs = Date.now()) {
 }
 function normalizeExplicitVpnCategory(raw) {
   const norm = String(raw || "").trim().toUpperCase();
-  if (norm === "ROUTER") return "ROUTER";
-  if (norm === "SIM") return "SIM";
+  if (norm === "ROUTER")
+    return "ROUTER";
+  if (norm === "SIM")
+    return "SIM";
   return null;
 }
 function hasRouterAccountHint(text) {
@@ -3618,7 +3690,8 @@ function hasFinite100GbHint(text) {
 }
 function resolveAuthoritativePackageCandidate(cand, pkgList) {
   const trimmed = String(cand || "").trim();
-  if (!trimmed) return null;
+  if (!trimmed)
+    return null;
   const lowerCand = trimmed.toLowerCase();
   if (lowerCand === "sim 100gb" || lowerCand === "sim_100" || lowerCand === "sim unlimited" || lowerCand === "sim_unlimited" || lowerCand === "router unlimited" || lowerCand === "router_unlimited") {
     return null;
@@ -3627,9 +3700,11 @@ function resolveAuthoritativePackageCandidate(cand, pkgList) {
     const ids = getAllIdentifiersForPackage(p.id, p.name, [p.templateId, ...p.aliases || []]);
     return ids.has(lowerCand);
   });
-  if (fromList) return fromList;
+  if (fromList)
+    return fromList;
   const canonical = findCanonicalPackage(trimmed, pkgList);
-  if (canonical) return canonical;
+  if (canonical)
+    return canonical;
   const normalizedCand = lowerCand.replace(/[_-]+/g, " ");
   const sortedPool = [...pkgList].sort((a, b) => b.name.length - a.name.length);
   for (const pkg of sortedPool) {
@@ -3682,7 +3757,8 @@ function resolveVpnAccountPackage(input, availablePackages) {
           break;
         }
       }
-      if (matchedPackage) break;
+      if (matchedPackage)
+        break;
     }
   }
   const accountLevelHint = [
@@ -3750,7 +3826,8 @@ function specialOfferAppliesToPackage(offer, packageId, packageName, extraIds, a
     return true;
   }
   const targetIdentifiers = getAllIdentifiersForPackage(packageId, packageName, extraIds);
-  if (targetIdentifiers.size === 0) return false;
+  if (targetIdentifiers.size === 0)
+    return false;
   const offerIdSet = /* @__PURE__ */ new Set();
   for (const rawOfferPkgId of [...offer.package_ids, ...normalizedOfferPkgIds]) {
     const offerIdentifiers = getAllIdentifiersForPackage(rawOfferPkgId, rawOfferPkgId);
@@ -3833,7 +3910,8 @@ function calculateSpecialOfferPackageBreakdown(offer, pkg, pricing) {
 function enrichSpecialOfferWithBreakdowns(offer, availablePackages, pricing, nowMs = Date.now()) {
   const matchedPackages = [];
   for (const pkg of availablePackages) {
-    if (pkg.enabled === false) continue;
+    if (pkg.enabled === false)
+      continue;
     if (specialOfferAppliesToPackage(offer, pkg.id, pkg.name, [pkg.templateId, ...pkg.aliases || []])) {
       matchedPackages.push(pkg);
     }
@@ -3851,10 +3929,12 @@ function enrichSpecialOfferWithBreakdowns(offer, availablePackages, pricing, now
 }
 function readLocalSpecialOffers() {
   try {
-    if (!fs2.existsSync(SPECIAL_OFFERS_FILE)) return [];
+    if (!fs2.existsSync(SPECIAL_OFFERS_FILE))
+      return [];
     const raw = fs2.readFileSync(SPECIAL_OFFERS_FILE, "utf-8");
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed.map(normalizeSpecialOfferRow);
+    if (Array.isArray(parsed))
+      return parsed.map(normalizeSpecialOfferRow);
     return [];
   } catch (err) {
     console.warn("[SpecialOfferService] Failed to read local special_offers.json:", err);
@@ -4008,7 +4088,8 @@ function deduplicateSpecialOffersByPackageAndDuration(offers) {
     }
     for (const pid of unclaimedPkgIds) {
       const canonical = resolveCanonicalPackageId(pid).toLowerCase();
-      if (canonical) claimedSet.add(canonical);
+      if (canonical)
+        claimedSet.add(canonical);
     }
     result.push({
       ...offer,
@@ -4364,10 +4445,13 @@ async function verifySpecialOfferCheckoutPrice(params) {
   };
 }
 function parseOrderPaymentExtraJson(rawPaymentMethod) {
-  if (!rawPaymentMethod) return {};
-  if (typeof rawPaymentMethod === "object") return rawPaymentMethod;
+  if (!rawPaymentMethod)
+    return {};
+  if (typeof rawPaymentMethod === "object")
+    return rawPaymentMethod;
   const trimmed = String(rawPaymentMethod).trim();
-  if (!trimmed.startsWith("{")) return {};
+  if (!trimmed.startsWith("{"))
+    return {};
   try {
     const parsed = JSON.parse(trimmed);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -4377,7 +4461,8 @@ function parseOrderPaymentExtraJson(rawPaymentMethod) {
 }
 function resolvePackageTypeCategorySignal(raw) {
   const val = String(raw || "").trim().toLowerCase();
-  if (!val) return null;
+  if (!val)
+    return null;
   const hasRouter = hasRouterAccountHint(val) || val === "router_unlimited";
   const hasSim = val.includes("sim") || val === "sim_100" || val === "sim_unlimited" || hasFinite100GbHint(val);
   if (hasRouter && hasSim) {
@@ -4385,8 +4470,10 @@ function resolvePackageTypeCategorySignal(raw) {
       `Conflicting package type category metadata "${raw}".`
     );
   }
-  if (hasRouter) return "ROUTER";
-  if (hasSim) return "SIM";
+  if (hasRouter)
+    return "ROUTER";
+  if (hasSim)
+    return "SIM";
   return null;
 }
 async function verifyRenewalCheckoutPrice(params) {
@@ -4438,11 +4525,16 @@ async function verifyRenewalCheckoutPrice(params) {
   }
   const submittedCanonicalPkg = resolveAuthoritativePackageCandidate(params.packageId, availablePackages) || resolveAuthoritativePackageCandidate(params.packageName, availablePackages) || null;
   const submittedCategories = /* @__PURE__ */ new Set();
-  if (submittedPlanIdCategory) submittedCategories.add(submittedPlanIdCategory);
-  if (submittedExplicitCategory) submittedCategories.add(submittedExplicitCategory);
-  if (submittedPackageTypeCategory) submittedCategories.add(submittedPackageTypeCategory);
-  if (submittedPlanNameTierCategory) submittedCategories.add(submittedPlanNameTierCategory);
-  if (submittedCanonicalPkg) submittedCategories.add(submittedCanonicalPkg.category);
+  if (submittedPlanIdCategory)
+    submittedCategories.add(submittedPlanIdCategory);
+  if (submittedExplicitCategory)
+    submittedCategories.add(submittedExplicitCategory);
+  if (submittedPackageTypeCategory)
+    submittedCategories.add(submittedPackageTypeCategory);
+  if (submittedPlanNameTierCategory)
+    submittedCategories.add(submittedPlanNameTierCategory);
+  if (submittedCanonicalPkg)
+    submittedCategories.add(submittedCanonicalPkg.category);
   if (submittedCategories.size > 1) {
     throw new RenewalPackageCategoryConflictError(
       "Conflicting SIM and Router renewal package metadata submitted. Please refresh and select a compatible renewal tier."
@@ -4544,11 +4636,14 @@ async function verifyRenewalCheckoutPrice(params) {
       }
     }
     const dbConfigTypeCat = resolvePackageTypeCategorySignal(cfgRow?.package_type);
-    if (dbConfigTypeCat) dbEvidenceCategories.add(dbConfigTypeCat);
+    if (dbConfigTypeCat)
+      dbEvidenceCategories.add(dbConfigTypeCat);
     const dbOrderExtraCat = normalizeExplicitVpnCategory(orderExtra?.category);
-    if (dbOrderExtraCat) dbEvidenceCategories.add(dbOrderExtraCat);
+    if (dbOrderExtraCat)
+      dbEvidenceCategories.add(dbOrderExtraCat);
     const dbOrderExtraTypeCat = resolvePackageTypeCategorySignal(orderExtra?.packageType);
-    if (dbOrderExtraTypeCat) dbEvidenceCategories.add(dbOrderExtraTypeCat);
+    if (dbOrderExtraTypeCat)
+      dbEvidenceCategories.add(dbOrderExtraTypeCat);
     dbDataLimit = cfgRow?.data_limit || accRow?.data_limit || null;
     const dbTotalBytes = Number(accRow?.total_bytes || 0);
     if (dbTotalBytes > 0 || hasFinite100GbHint(String(dbDataLimit || ""))) {
@@ -4833,7 +4928,8 @@ var init_apiTimeoutRoutes = __esm({
 // src/api/services/paymentSlipService.ts
 import crypto4 from "crypto";
 async function ensurePaymentSlipsBucketExists() {
-  if (bucketEnsureAttempted) return;
+  if (bucketEnsureAttempted)
+    return;
   const hasServiceRoleKey = Boolean(
     process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY
   );
@@ -4966,7 +5062,8 @@ async function checkIsUserAdmin(userUid, _userEmail) {
 async function canCustomerAccessSlip(parsed, userUid, userEmail) {
   const cleanEmail = String(userEmail || "").trim().toLowerCase();
   const cleanUid = String(userUid || "").trim().toLowerCase();
-  if (!cleanEmail && !cleanUid) return false;
+  if (!cleanEmail && !cleanUid)
+    return false;
   const lowerPath = parsed.objectPath.toLowerCase();
   const segments = lowerPath.split("/").map((s) => s.trim());
   if (cleanEmail && segments.includes(cleanEmail)) {
@@ -5793,11 +5890,13 @@ async function verifyRenewTargetAccountOwnership(params) {
   let accByUuid = null;
   if (requestedAccountId) {
     const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("id", requestedAccountId).maybeSingle();
-    if (vAcc) accById = vAcc;
+    if (vAcc)
+      accById = vAcc;
   }
   if (requestedUuid) {
     const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("uuid", requestedUuid).maybeSingle();
-    if (vAcc) accByUuid = vAcc;
+    if (vAcc)
+      accByUuid = vAcc;
   }
   for (const candidateAcc of [accById, accByUuid].filter(Boolean)) {
     const accOwnerUid = String(candidateAcc.user_id || "").trim();
@@ -5869,9 +5968,11 @@ var init_renewController = __esm({
     isAutoActivateNewOrdersEnabled = () => String(process.env.AUTO_ACTIVATE_NEW_ORDERS_ENABLED || "false").trim().toLowerCase() === "true";
     getAutoActivateNewOrdersAllowlist = () => String(process.env.AUTO_ACTIVATE_NEW_ORDERS_ALLOWLIST || "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
     isUserAuthorizedForAutoActivateNewOrders = (uid, email) => {
-      if (!isAutoActivateNewOrdersEnabled()) return false;
+      if (!isAutoActivateNewOrdersEnabled())
+        return false;
       const allowlist = getAutoActivateNewOrdersAllowlist();
-      if (allowlist.length === 0) return true;
+      if (allowlist.length === 0)
+        return true;
       const normUid = String(uid || "").trim().toLowerCase();
       const normEmail = String(email || "").trim().toLowerCase();
       return Boolean(normUid && allowlist.includes(normUid) || normEmail && allowlist.includes(normEmail));
@@ -5879,18 +5980,23 @@ var init_renewController = __esm({
     isAutoActivateRenewalsEnabled = () => String(process.env.AUTO_ACTIVATE_RENEWALS_ENABLED || "false").trim().toLowerCase() === "true";
     getAutoActivateRenewalsAllowlist = () => String(process.env.AUTO_ACTIVATE_RENEWALS_ALLOWLIST || "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
     isUserAuthorizedForAutoActivateRenewals = (uid, email) => {
-      if (!isAutoActivateRenewalsEnabled()) return false;
+      if (!isAutoActivateRenewalsEnabled())
+        return false;
       const allowlist = getAutoActivateRenewalsAllowlist();
-      if (allowlist.length === 0) return false;
+      if (allowlist.length === 0)
+        return false;
       const normUid = String(uid || "").trim().toLowerCase();
       const normEmail = String(email || "").trim().toLowerCase();
       return Boolean(normUid && allowlist.includes(normUid) || normEmail && allowlist.includes(normEmail));
     };
     getSafeOrderSourceLabel = (rawSource) => {
       const normalized = String(rawSource || "").trim().toLowerCase();
-      if (!normalized) return "missing";
-      if (normalized === "store_checkout") return "store_checkout";
-      if (normalized === "billing_page") return "billing_page";
+      if (!normalized)
+        return "missing";
+      if (normalized === "store_checkout")
+        return "store_checkout";
+      if (normalized === "billing_page")
+        return "billing_page";
       return "other";
     };
     evaluateAutoActivationDebugContext = (uid, email, rawSource) => {
@@ -5918,9 +6024,12 @@ var init_renewController = __esm({
       };
     };
     resolveAutoActivationSkipReason = (ctx) => {
-      if (!ctx.flagEnabled) return "FLAG_DISABLED";
-      if (ctx.isManualBilling) return "MANUAL_BILLING_ORDER";
-      if (ctx.allowlistConfigured && !ctx.customerMatchesAllowlist) return "ALLOWLIST_MISMATCH";
+      if (!ctx.flagEnabled)
+        return "FLAG_DISABLED";
+      if (ctx.isManualBilling)
+        return "MANUAL_BILLING_ORDER";
+      if (ctx.allowlistConfigured && !ctx.customerMatchesAllowlist)
+        return "ALLOWLIST_MISMATCH";
       return "NOT_AUTHORIZED";
     };
     logAutoActivationDebug = (stage, payload) => {
@@ -6098,7 +6207,8 @@ var init_renewController = __esm({
         let submittedFiniteGb = null;
         let submittedUnlimited = false;
         for (const hint of submittedQuotaHints) {
-          if (hint.val === void 0 || hint.val === null || String(hint.val).trim() === "") continue;
+          if (hint.val === void 0 || hint.val === null || String(hint.val).trim() === "")
+            continue;
           const parsedHint = parseExplicitRenewalQuotaSignal(hint.val);
           if (parsedHint.kind === "ambiguous") {
             res.status(400).json({
@@ -6135,7 +6245,8 @@ var init_renewController = __esm({
           try {
             const lookupUuid = String(verifiedTargetVpnAccount?.uuid || requestedUuid).trim();
             const { data: cfgRow } = await dbClient.from("vpn_configs").select("id, uuid, package_name, data_limit, order_id").eq("uuid", lookupUuid).maybeSingle();
-            if (cfgRow) verifiedTargetVpnConfig = cfgRow;
+            if (cfgRow)
+              verifiedTargetVpnConfig = cfgRow;
           } catch (_cfgErr) {
           }
         }
@@ -6506,7 +6617,8 @@ var init_renewController = __esm({
             durationMonths = Number(parsedNotes.durationMonths);
           } else if (parsedNotes.duration) {
             const numMatch = String(parsedNotes.duration).match(/(\d+)/);
-            if (numMatch) durationMonths = Number(numMatch[1]);
+            if (numMatch)
+              durationMonths = Number(numMatch[1]);
           }
         }
         if (!Number.isFinite(durationMonths) || durationMonths < 1) {
@@ -6580,23 +6692,28 @@ var init_renewController = __esm({
         let targetVpnAcc = null;
         if (orderId) {
           const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("order_id", orderId).maybeSingle();
-          if (vAcc) targetVpnAcc = vAcc;
+          if (vAcc)
+            targetVpnAcc = vAcc;
         }
         if (!targetVpnAcc && specAccountId) {
           const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("id", specAccountId).maybeSingle();
-          if (vAcc) targetVpnAcc = vAcc;
+          if (vAcc)
+            targetVpnAcc = vAcc;
         }
         if (!targetVpnAcc && specUuid) {
           const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("uuid", specUuid).maybeSingle();
-          if (vAcc) targetVpnAcc = vAcc;
+          if (vAcc)
+            targetVpnAcc = vAcc;
         }
         if (!targetVpnAcc && data.user_id) {
           const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").eq("user_id", data.user_id).order("created_at", { ascending: false }).limit(1).maybeSingle();
-          if (vAcc) targetVpnAcc = vAcc;
+          if (vAcc)
+            targetVpnAcc = vAcc;
         }
         if (!targetVpnAcc && email) {
           const { data: vAcc } = await dbClient.from("vpn_accounts").select("*").ilike("email", email).order("created_at", { ascending: false }).limit(1).maybeSingle();
-          if (vAcc) targetVpnAcc = vAcc;
+          if (vAcc)
+            targetVpnAcc = vAcc;
         }
         const targetUuid = targetVpnAcc?.uuid || specUuid;
         if (!targetUuid) {
@@ -6678,17 +6795,20 @@ var init_renewController = __esm({
             let targetParentOrder = null;
             try {
               const { data: cfgRow } = await dbClient.from("vpn_configs").select("*").eq("uuid", targetUuid).maybeSingle();
-              if (cfgRow) targetVpnConfig = cfgRow;
+              if (cfgRow)
+                targetVpnConfig = cfgRow;
             } catch {
             }
             try {
               if (targetVpnAcc?.order_id) {
                 const { data: ordRow } = await dbClient.from("orders").select("*").eq("id", targetVpnAcc.order_id).maybeSingle();
-                if (ordRow) targetParentOrder = ordRow;
+                if (ordRow)
+                  targetParentOrder = ordRow;
               }
               if (!targetParentOrder) {
                 const { data: ordRowByUuid } = await dbClient.from("orders").select("*").eq("client_uuid", targetUuid).order("created_at", { ascending: false }).limit(1).maybeSingle();
-                if (ordRowByUuid) targetParentOrder = ordRowByUuid;
+                if (ordRowByUuid)
+                  targetParentOrder = ordRowByUuid;
               }
             } catch {
             }
@@ -6806,10 +6926,12 @@ var init_renewController = __esm({
           };
           if (targetVpnAcc?.id) {
             const { error: vErr } = await dbClient.from("vpn_accounts").update(accUpdatePayload).eq("id", targetVpnAcc.id);
-            if (!vErr) updatedSpecific = true;
+            if (!vErr)
+              updatedSpecific = true;
           } else if (targetUuid) {
             const { error: vErr } = await dbClient.from("vpn_accounts").update(accUpdatePayload).eq("uuid", targetUuid);
-            if (!vErr) updatedSpecific = true;
+            if (!vErr)
+              updatedSpecific = true;
           }
           if (!updatedSpecific && targetUuid) {
             await dbClient.from("vpn_accounts").update(accUpdatePayload).eq("uuid", targetUuid);
@@ -6913,7 +7035,8 @@ var init_renewController = __esm({
           dbClient: req.dbClient || supabaseAdmin || supabase,
           signal: req.timeoutSignal
         });
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         res.json({
           success: true,
           provisionalConfirmed: result.provisionalConfirmed,
@@ -6923,7 +7046,8 @@ var init_renewController = __esm({
       } catch (error) {
         const statusCode = Number(error?.statusCode) || 500;
         console.error(`[RenewController] Error approving renewal request ${requestId}:`, error?.message || error);
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         res.status(statusCode).json({
           success: false,
           error: error?.message || "Failed to approve renewal and reactivate 3X-UI client. The request remains pending and can be retried safely.",
@@ -7017,7 +7141,8 @@ var init_renewController = __esm({
           updatedRow = manualRejectedRow;
         } else {
           const { data: refreshedRow } = await dbClient.from("renew_requests").select("*").eq("id", cleanRequestId).maybeSingle();
-          if (refreshedRow) updatedRow = refreshedRow;
+          if (refreshedRow)
+            updatedRow = refreshedRow;
         }
         if (!options?.skipSideEffects) {
           try {
@@ -7085,7 +7210,8 @@ var init_renewController = __esm({
           dbClient: req.dbClient || supabaseAdmin || supabase,
           signal: req.timeoutSignal
         });
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         res.json({
           success: true,
           provisionalRevoked: result.provisionalRevoked,
@@ -7095,7 +7221,8 @@ var init_renewController = __esm({
       } catch (error) {
         const statusCode = Number(error?.statusCode) || 500;
         console.error(`[RenewController] Error rejecting renewal request ${requestId}:`, error?.message || error);
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         res.status(statusCode).json({
           success: false,
           error: error?.message || "Failed to reject renewal request",
@@ -7955,7 +8082,8 @@ async function claimTelegramDispatch(params) {
   }
 }
 async function finalizeTelegramDispatch(params) {
-  if (!params.dispatchId || !params.dbClient) return;
+  if (!params.dispatchId || !params.dbClient)
+    return;
   try {
     await params.dbClient.from("notification_dispatches").update({
       status: params.status,
@@ -7975,7 +8103,8 @@ var init_telegramService = __esm({
     "use strict";
     init_supabase();
     formatDateTime = (val) => {
-      if (!val) return "N/A";
+      if (!val)
+        return "N/A";
       if (val instanceof Date) {
         return val.toISOString().replace("T", " ").substring(0, 19);
       }
@@ -8810,7 +8939,8 @@ ${reason}`;
     };
     answerTelegramCallbackQuery = async (callbackQueryId, text, showAlert = false, fetchFn = fetch) => {
       const botToken = process.env.TELEGRAM_BOT_TOKEN;
-      if (!botToken || !callbackQueryId) return;
+      if (!botToken || !callbackQueryId)
+        return;
       try {
         const url = `https://api.telegram.org/bot${botToken}/answerCallbackQuery`;
         await fetchFn(url, {
@@ -8829,7 +8959,8 @@ ${reason}`;
     };
     sendTelegramFollowUpMessage = async (chatId, text, replyToMessageId, fetchFn = fetch) => {
       const botToken = process.env.TELEGRAM_BOT_TOKEN;
-      if (!botToken || !chatId || !text) return;
+      if (!botToken || !chatId || !text)
+        return;
       try {
         const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
         const bodyPayload = {
@@ -8853,7 +8984,8 @@ ${reason}`;
     };
     removeTelegramMessageInlineKeyboard = async (chatId, messageId) => {
       const botToken = process.env.TELEGRAM_BOT_TOKEN;
-      if (!botToken || !chatId || !messageId) return;
+      if (!botToken || !chatId || !messageId)
+        return;
       try {
         const url = `https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`;
         await fetch(url, {
@@ -8930,7 +9062,8 @@ ${statusSection}`;
     };
     editTelegramOrderMessage = async (params) => {
       const botToken = process.env.TELEGRAM_BOT_TOKEN;
-      if (!botToken || !params.chatId || !params.messageId) return;
+      if (!botToken || !params.chatId || !params.messageId)
+        return;
       const updatedText = buildUpdatedOrderTelegramText(
         params.originalText,
         params.order,
@@ -8964,7 +9097,8 @@ ${statusSection}`;
       }
     };
     syncOrderTelegramInlineMessage = async (orderIdentifier, finalStatus, meta) => {
-      if (!orderIdentifier) return;
+      if (!orderIdentifier)
+        return;
       const cleanId = String(orderIdentifier).trim();
       let cached = orderTelegramMessageCache.get(cleanId);
       let orderRow = null;
@@ -9012,7 +9146,8 @@ ${statusSection}`;
           }
         }
       }
-      if (!cached || !cached.chatId || !cached.messageId) return;
+      if (!cached || !cached.chatId || !cached.messageId)
+        return;
       await editTelegramOrderMessage({
         chatId: cached.chatId,
         messageId: cached.messageId,
@@ -9074,7 +9209,8 @@ ${statusSection}`;
     };
     editTelegramRenewMessage = async (params) => {
       const botToken = process.env.TELEGRAM_BOT_TOKEN;
-      if (!botToken || !params.chatId || !params.messageId) return;
+      if (!botToken || !params.chatId || !params.messageId)
+        return;
       const updatedText = buildUpdatedRenewTelegramText(
         params.originalText,
         params.renewRow,
@@ -9109,7 +9245,8 @@ ${statusSection}`;
       }
     };
     syncRenewTelegramInlineMessage = async (requestId, finalStatus, meta) => {
-      if (!requestId) return;
+      if (!requestId)
+        return;
       const cleanId = String(requestId).trim();
       let cached = renewTelegramMessageCache.get(cleanId);
       let renewRow = null;
@@ -9131,7 +9268,8 @@ ${statusSection}`;
         } catch {
         }
       }
-      if (!cached || !cached.chatId || !cached.messageId) return;
+      if (!cached || !cached.chatId || !cached.messageId)
+        return;
       await editTelegramRenewMessage({
         chatId: cached.chatId,
         messageId: cached.messageId,
@@ -9202,17 +9340,20 @@ ${statusSection}`;
     };
     fetchOrderFromSupabaseForTelegram = async (rawOrderId) => {
       const cleanId = String(rawOrderId || "").trim();
-      if (!cleanId) return null;
+      if (!cleanId)
+        return null;
       const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
       if (isUuid) {
         const { data } = await supabaseAdmin.from("orders").select("*").or(`id.eq.${cleanId},order_id.eq.${cleanId}`).maybeSingle();
-        if (data) return data;
+        if (data)
+          return data;
       }
       const { data: byOrderId } = await supabaseAdmin.from("orders").select("*").eq("order_id", cleanId).maybeSingle();
       return byOrderId || null;
     };
     handleTelegramCallbackQuery = async (callbackQuery, deps) => {
-      if (!callbackQuery || !callbackQuery.id) return;
+      if (!callbackQuery || !callbackQuery.id)
+        return;
       const dbClient = deps?.dbClient || supabaseAdmin;
       const fetchFn = deps?.fetchFn || fetch;
       const verifyAdminFn = deps?.verifyAdminFn || verifyTelegramAdminAuthorization;
@@ -9450,8 +9591,10 @@ ${statusSection}`;
           );
           return;
         }
-        if (lockedDbId) inFlightTelegramOrderActions.add(lockedDbId);
-        if (lockedCanonicalOrderId) inFlightTelegramOrderActions.add(lockedCanonicalOrderId);
+        if (lockedDbId)
+          inFlightTelegramOrderActions.add(lockedDbId);
+        if (lockedCanonicalOrderId)
+          inFlightTelegramOrderActions.add(lockedCanonicalOrderId);
         const statusLower = String(order.status || "").toLowerCase().trim();
         const paymentStatusLower = String(order.payment_status || "").toLowerCase().trim();
         let existingVpnConfig = null;
@@ -9617,12 +9760,15 @@ Reason: ${safeErrorMessage}`,
         }
       } finally {
         inFlightTelegramOrderActions.delete(targetOrderId);
-        if (lockedDbId) inFlightTelegramOrderActions.delete(lockedDbId);
-        if (lockedCanonicalOrderId) inFlightTelegramOrderActions.delete(lockedCanonicalOrderId);
+        if (lockedDbId)
+          inFlightTelegramOrderActions.delete(lockedDbId);
+        if (lockedCanonicalOrderId)
+          inFlightTelegramOrderActions.delete(lockedCanonicalOrderId);
       }
     };
     handleTelegramUpdate = async (update) => {
-      if (!update || typeof update !== "object") return;
+      if (!update || typeof update !== "object")
+        return;
       if (update.callback_query) {
         await handleTelegramCallbackQuery(update.callback_query);
       }
@@ -9630,7 +9776,8 @@ Reason: ${safeErrorMessage}`,
     telegramPollingInitialized = false;
     lastTelegramUpdateOffset = 0;
     startTelegramBotPolling = async () => {
-      if (telegramPollingInitialized) return;
+      if (telegramPollingInitialized)
+        return;
       const botToken = process.env.TELEGRAM_BOT_TOKEN;
       if (!botToken) {
         return;
@@ -9830,7 +9977,8 @@ function assertRequestNotTimedOutBeforeExternalMutation(signal, operationLabel =
   }
 }
 function isHttp400Or422Error(err) {
-  if (!err) return false;
+  if (!err)
+    return false;
   const httpStatus = Number(err?.response?.status ?? err?.statusCode ?? err?.status ?? 0);
   if (httpStatus === 400 || httpStatus === 422) {
     return true;
@@ -9839,7 +9987,8 @@ function isHttp400Or422Error(err) {
   return /3X-UI API Error:\s*(400|422)\b/i.test(msg);
 }
 function isDefinitiveNonAppliedMutationError(err) {
-  if (!err) return false;
+  if (!err)
+    return false;
   const httpStatus = Number(err?.response?.status ?? err?.statusCode ?? err?.status ?? 0);
   if (httpStatus === 404 || httpStatus === 405) {
     return true;
@@ -9861,14 +10010,17 @@ function isDefinitiveNonAppliedMutationError(err) {
   return false;
 }
 function sanitizeAutoRenewalBlockedReason(reason) {
-  if (reason === void 0 || reason === null) return null;
+  if (reason === void 0 || reason === null)
+    return null;
   const raw = String(reason).trim();
-  if (!raw) return null;
+  if (!raw)
+    return null;
   if (/^[A-Za-z0-9_:-]{1,80}$/.test(raw)) {
     return raw;
   }
   let sanitized = raw.replace(/bot[0-9]+:[A-Za-z0-9_-]+/gi, "bot[REDACTED]").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?/g, "[REDACTED_JWT]").replace(/\b(?:sb_secret|sb_publishable|sbp|sk|pk)_[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_KEY]").replace(/\b(?:postgres(?:ql)?|mysql|redis|https?):\/\/[^\s'"<>]+/gi, "[REDACTED_URL]").replace(/\b(?:password|passwd|secret|token|api[_-]?key|service[_-]?role[_-]?key)\s*[:=]\s*[^\s,;]+/gi, "[REDACTED_SECRET]").replace(/\r?\n.*$/s, "").replace(/\s+/g, " ").trim();
-  if (!sanitized) return "PROVISIONING_HELD_FOR_MANUAL_REVIEW";
+  if (!sanitized)
+    return "PROVISIONING_HELD_FOR_MANUAL_REVIEW";
   return sanitized.slice(0, 120);
 }
 function parseExplicitRenewalQuotaSignal(rawValue) {
@@ -10061,8 +10213,10 @@ function resolveAuthoritativeRenewalQuota(params) {
     };
   };
   const normalizeCanonicalFiniteMonthlyGb = (rawGb) => {
-    if (rawGb === 100) return 100;
-    if (safeMonths > 1 && rawGb === 100 * safeMonths) return 100;
+    if (rawGb === 100)
+      return 100;
+    if (safeMonths > 1 && rawGb === 100 * safeMonths)
+      return 100;
     return null;
   };
   if (isServerVerified) {
@@ -10152,7 +10306,8 @@ function resolveAuthoritativeRenewalQuota(params) {
   let foundUnlimited = false;
   let explicitCanonicalPlanId = null;
   for (const field of legacyFields) {
-    if (field.val === void 0 || field.val === null || String(field.val).trim() === "") continue;
+    if (field.val === void 0 || field.val === null || String(field.val).trim() === "")
+      continue;
     const normalizedPlan = normalizeCanonicalRenewalPlanId(field.val);
     if (normalizedPlan) {
       if (explicitCanonicalPlanId && explicitCanonicalPlanId !== normalizedPlan) {
@@ -10167,7 +10322,8 @@ function resolveAuthoritativeRenewalQuota(params) {
     if (field.name === "quota_mode") {
       const qm = String(field.val).trim().toLowerCase();
       if (qm === "finite") {
-        if (foundFiniteGb === null) foundFiniteGb = 100;
+        if (foundFiniteGb === null)
+          foundFiniteGb = 100;
         continue;
       }
       if (qm === "unlimited") {
@@ -10258,11 +10414,13 @@ function calculateOrderDurationAndExpiry(params) {
         durationMonths = n;
       }
     }
-    if (!durationMonths) durationMonths = 1;
+    if (!durationMonths)
+      durationMonths = 1;
   }
   const canonicalDurationKey = durationMonths === 1 ? "1 Month" : `${durationMonths} Months`;
   let days = durationMonths * 30;
-  if (durationMonths === 12) days = 365;
+  if (durationMonths === 12)
+    days = 365;
   if (params.durationProfiles) {
     if (params.durationProfiles[rawDurationStr]) {
       days = Number(params.durationProfiles[rawDurationStr]);
@@ -10412,14 +10570,16 @@ async function acquireDurableProvisioningOperationLock(params) {
   }
 }
 async function renewDurableProvisioningOperationLock(params) {
-  if (!params.dbClient || typeof params.dbClient.rpc !== "function") return false;
+  if (!params.dbClient || typeof params.dbClient.rpc !== "function")
+    return false;
   try {
     const { data, error } = await params.dbClient.rpc("renew_provisioning_lock", {
       p_operation_key: params.operationKey,
       p_lock_owner_id: params.lockOwnerId,
       p_lease_seconds: params.leaseSeconds || DEFAULT_LOCK_LEASE_SECONDS
     });
-    if (error) return false;
+    if (error)
+      return false;
     return Boolean(data);
   } catch {
     return false;
@@ -10558,7 +10718,8 @@ async function withInboundWriteLock(params, fn) {
       await new Promise((r) => setTimeout(r, backoffMs));
     }
     const assertInboundLockStillHeld = async () => {
-      if (!acquiredLock?.tableAvailable) return;
+      if (!acquiredLock?.tableAvailable)
+        return;
       const renewed = await renewDurableProvisioningOperationLock({
         dbClient: params.dbClient,
         operationKey: inboundKey,
@@ -10615,7 +10776,8 @@ async function withInboundWriteLock(params, fn) {
 async function assertNoUnresolvedClientRenewalGrant(params) {
   const { dbClient, clientUuid, excludeRenewRequestId, operationDescription } = params;
   const cleanUuid = String(clientUuid || "").trim();
-  if (!cleanUuid || !dbClient || typeof dbClient.from !== "function") return;
+  if (!cleanUuid || !dbClient || typeof dbClient.from !== "function")
+    return;
   try {
     const { data: grants, error } = await dbClient.from("vpn_entitlement_grants").select("id, grant_type, source_id, status, provisional").eq("client_uuid", cleanUuid).eq("grant_type", "renewal").in("status", ["provisioning", "provisional", "uncertain", "revoke_failed"]);
     if (error) {
@@ -10640,7 +10802,8 @@ async function assertNoUnresolvedClientRenewalGrant(params) {
       throw conflictErr;
     }
   } catch (err) {
-    if (err?.statusCode === 409) throw err;
+    if (err?.statusCode === 409)
+      throw err;
     if (isMissingSchemaOrRpcError(err) && !isAutoActivateRenewalsFlagEnabled()) {
       return;
     }
@@ -10692,7 +10855,8 @@ async function withClientMutationLock(params, fn) {
       throw conflictErr;
     }
     const assertClientLockStillHeld = async () => {
-      if (!lockRes.tableAvailable) return;
+      if (!lockRes.tableAvailable)
+        return;
       const renewed = await renewDurableProvisioningOperationLock({
         dbClient: params.dbClient,
         operationKey,
@@ -11006,7 +11170,8 @@ async function provisionProvisionalRenewal(renewRequestId, options) {
     }
   };
   const getRemainingRequestTimeoutMs = () => {
-    if (deadlineMs === void 0) return void 0;
+    if (deadlineMs === void 0)
+      return void 0;
     const remaining = deadlineMs - Date.now();
     if (remaining <= 0) {
       assertCanDispatchBeforeExternalMutation("provisional renewal 3X-UI dispatch");
@@ -11114,11 +11279,13 @@ async function provisionProvisionalRenewal(renewRequestId, options) {
     let vpnAccount = null;
     if (targetAccountId) {
       const { data } = await dbClient.from("vpn_accounts").select("*").eq("id", targetAccountId).maybeSingle();
-      if (data) vpnAccount = data;
+      if (data)
+        vpnAccount = data;
     }
     if (!vpnAccount && targetUuidFromReq) {
       const { data } = await dbClient.from("vpn_accounts").select("*").eq("uuid", targetUuidFromReq).maybeSingle();
-      if (data) vpnAccount = data;
+      if (data)
+        vpnAccount = data;
     }
     if (!vpnAccount || !vpnAccount.uuid) {
       return {
@@ -11164,11 +11331,13 @@ async function provisionProvisionalRenewal(renewRequestId, options) {
     let parentOrder = null;
     if (vpnAccount.order_id) {
       const { data } = await dbClient.from("orders").select("*").eq("id", vpnAccount.order_id).maybeSingle();
-      if (data) parentOrder = data;
+      if (data)
+        parentOrder = data;
     }
     if (!parentOrder) {
       const { data } = await dbClient.from("orders").select("*").eq("client_uuid", clientUuid).order("created_at", { ascending: false }).limit(1).maybeSingle();
-      if (data) parentOrder = data;
+      if (data)
+        parentOrder = data;
     }
     if (!parentOrder || !parentOrder.id) {
       return {
@@ -11224,13 +11393,16 @@ async function provisionProvisionalRenewal(renewRequestId, options) {
             operationDescription: "automatic renewal provisioning"
           });
           const { data: freshAcc } = await dbClient.from("vpn_accounts").select("*").eq("id", vpnAccount.id).maybeSingle();
-          if (freshAcc) vpnAccount = freshAcc;
+          if (freshAcc)
+            vpnAccount = freshAcc;
           const { data: freshParent } = await dbClient.from("orders").select("*").eq("id", parentOrder.id).maybeSingle();
-          if (freshParent) parentOrder = freshParent;
+          if (freshParent)
+            parentOrder = freshParent;
           let { data: vpnConfig } = await dbClient.from("vpn_configs").select("*").eq("uuid", clientUuid).maybeSingle();
           if (!vpnConfig && parentOrder.id) {
             const { data: byOrdCfg } = await dbClient.from("vpn_configs").select("*").eq("order_id", parentOrder.id).maybeSingle();
-            if (byOrdCfg) vpnConfig = byOrdCfg;
+            if (byOrdCfg)
+              vpnConfig = byOrdCfg;
           }
           assertCanDispatchBeforeExternalMutation("provisional renewal 3X-UI lookup");
           const allInbounds = await getInboundsCall(true);
@@ -11273,21 +11445,26 @@ async function provisionProvisionalRenewal(renewRequestId, options) {
             dbExpiryMs = rawAccExp < 1e10 ? rawAccExp * 1e3 : Math.trunc(rawAccExp);
           } else if (vpnAccount.expiry_date) {
             const parsed = new Date(vpnAccount.expiry_date).getTime();
-            if (!Number.isNaN(parsed) && parsed > 0) dbExpiryMs = parsed;
+            if (!Number.isNaN(parsed) && parsed > 0)
+              dbExpiryMs = parsed;
           } else if (parentOrder.expiry_date) {
             const parsed = new Date(parentOrder.expiry_date).getTime();
-            if (!Number.isNaN(parsed) && parsed > 0) dbExpiryMs = parsed;
+            if (!Number.isNaN(parsed) && parsed > 0)
+              dbExpiryMs = parsed;
           }
           const MAX_EXPIRY_DISCREPANCY_MS = 5 * 60 * 1e3;
           const dbExpiryCandidates = [];
-          if (dbExpiryMs > 0) dbExpiryCandidates.push({ label: "vpn_accounts", ms: dbExpiryMs });
+          if (dbExpiryMs > 0)
+            dbExpiryCandidates.push({ label: "vpn_accounts", ms: dbExpiryMs });
           if (vpnConfig?.expiry_date) {
             const cfgMs = new Date(vpnConfig.expiry_date).getTime();
-            if (!Number.isNaN(cfgMs) && cfgMs > 0) dbExpiryCandidates.push({ label: "vpn_configs", ms: cfgMs });
+            if (!Number.isNaN(cfgMs) && cfgMs > 0)
+              dbExpiryCandidates.push({ label: "vpn_configs", ms: cfgMs });
           }
           if (parentOrder?.expiry_date) {
             const ordMs = new Date(parentOrder.expiry_date).getTime();
-            if (!Number.isNaN(ordMs) && ordMs > 0) dbExpiryCandidates.push({ label: "orders", ms: ordMs });
+            if (!Number.isNaN(ordMs) && ordMs > 0)
+              dbExpiryCandidates.push({ label: "orders", ms: ordMs });
           }
           if (liveExpiryMs > 0) {
             const excessiveDrift = dbExpiryCandidates.find(
@@ -11515,7 +11692,8 @@ async function provisionProvisionalRenewal(renewRequestId, options) {
                   try {
                     const res = await requestApiCall(`/panel/api/inbounds/get/${inboundId}`, "GET");
                     const obj = res?.obj || res;
-                    if (obj && typeof obj === "object" && obj.id !== void 0) return obj;
+                    if (obj && typeof obj === "object" && obj.id !== void 0)
+                      return obj;
                   } catch (_e) {
                   }
                   const list = await getInboundsCall(true);
@@ -12170,7 +12348,8 @@ async function revokeProvisionalRenewal(renewRequestId, reason, options) {
       const { data: otherClientGrants } = await dbClient.from("vpn_entitlement_grants").select("id, source_id, status, created_at").eq("client_uuid", clientUuid).eq("grant_type", "renewal").neq("id", grantRow.id);
       const hasNewerActiveGrant = (otherClientGrants || []).some((g) => {
         const st = String(g.status || "").toLowerCase();
-        if (st === "revoked" || st === "failed") return false;
+        if (st === "revoked" || st === "failed")
+          return false;
         const gCreated = g.created_at ? new Date(g.created_at).getTime() : 0;
         const curCreated = grantRow.created_at ? new Date(grantRow.created_at).getTime() : 0;
         return gCreated >= curCreated;
@@ -12194,7 +12373,8 @@ async function revokeProvisionalRenewal(renewRequestId, reason, options) {
         throw conflictErr;
       }
       const assertRenewLockStillHeld = async (stage) => {
-        if (!options?.heldRenewLockOwnerId) return;
+        if (!options?.heldRenewLockOwnerId)
+          return;
         if (options?.heldRenewLockTableAvailable === false) {
           const missingErr = new Error(
             `Missing verified durable renewal lock 'renew:${cleanRequestId}' (${stage}); refusing to proceed without required lock.`
@@ -12243,7 +12423,8 @@ async function revokeProvisionalRenewal(renewRequestId, reason, options) {
               try {
                 const res = await requestApiCall(`/panel/api/inbounds/get/${inboundId}`, "GET");
                 const obj = res?.obj || res;
-                if (obj && typeof obj === "object" && obj.id !== void 0) return obj;
+                if (obj && typeof obj === "object" && obj.id !== void 0)
+                  return obj;
               } catch (_e) {
               }
               const list = await getInboundsCall(true);
@@ -12812,17 +12993,20 @@ var init_xuiService = __esm({
     getInboundsSnapshotTimestamp = () => lastInboundsCacheTime;
     getXuiAuthTimeoutMs = () => {
       const raw = Number(process.env.XUI_AUTH_TIMEOUT_MS);
-      if (!Number.isFinite(raw) || raw <= 0) return 6e3;
+      if (!Number.isFinite(raw) || raw <= 0)
+        return 6e3;
       return Math.max(2e3, Math.min(Math.floor(raw), 12e3));
     };
     getXuiSingleInboundTimeoutMs = () => {
       const raw = Number(process.env.XUI_SINGLE_INBOUND_TIMEOUT_MS);
-      if (!Number.isFinite(raw) || raw <= 0) return 8e3;
+      if (!Number.isFinite(raw) || raw <= 0)
+        return 8e3;
       return Math.max(2e3, Math.min(Math.floor(raw), 15e3));
     };
     getXuiFullListTimeoutMs = () => {
       const raw = Number(process.env.XUI_FULL_LIST_TIMEOUT_MS);
-      if (!Number.isFinite(raw) || raw <= 0) return 15e3;
+      if (!Number.isFinite(raw) || raw <= 0)
+        return 15e3;
       return Math.max(5e3, Math.min(Math.floor(raw), 25e3));
     };
     cachedXuiConfig = null;
@@ -12859,7 +13043,8 @@ var init_xuiService = __esm({
       map.set(key, value);
       while (map.size > maxEntries) {
         const oldestKey = map.keys().next().value;
-        if (oldestKey === void 0) break;
+        if (oldestKey === void 0)
+          break;
         const oldestVal = map.get(oldestKey);
         map.delete(oldestKey);
         if (onEvict) {
@@ -12895,7 +13080,8 @@ var init_xuiService = __esm({
         if (victimKey === void 0) {
           victimKey = xuiAuthGenerationByScope.keys().next().value;
         }
-        if (victimKey === void 0) break;
+        if (victimKey === void 0)
+          break;
         const evictedGen = xuiAuthGenerationByScope.get(victimKey) ?? 0;
         xuiAuthGenerationByScope.delete(victimKey);
         minValidAuthGenerationFloor = Math.max(minValidAuthGenerationFloor, evictedGen + 1);
@@ -12909,7 +13095,8 @@ var init_xuiService = __esm({
     };
     getScopeAuthGeneration = (scopeKey) => {
       const existing = xuiAuthGenerationByScope.get(scopeKey);
-      if (existing !== void 0) return existing;
+      if (existing !== void 0)
+        return existing;
       return Math.max(globalXuiAuthEpoch, minValidAuthGenerationFloor, nextMonotonicAuthGeneration);
     };
     ensureScopeAuthGeneration = (scopeKey) => {
@@ -13056,7 +13243,8 @@ var init_xuiService = __esm({
         cachedXuiAuthByScope.delete(scopeKey);
       } else {
         const panelPart = scopeKey.split("::")[0];
-        if (panelPart) confirmedUnsupportedCsrfByPanel.delete(panelPart);
+        if (panelPart)
+          confirmedUnsupportedCsrfByPanel.delete(panelPart);
       }
       xuiAuthInFlight.delete(scopeKey);
       return nextGen;
@@ -13117,7 +13305,8 @@ var init_xuiService = __esm({
     };
     computePanelIdentity = (panelUrl) => {
       const trimmed = String(panelUrl || "").trim();
-      if (!trimmed) return "";
+      if (!trimmed)
+        return "";
       let parsed;
       try {
         parsed = new URL(trimmed);
@@ -13137,14 +13326,16 @@ var init_xuiService = __esm({
     };
     canonicalizeXuiPanelUrl = (urlStr) => {
       const trimmed = String(urlStr || "").trim();
-      if (!trimmed) return "";
+      if (!trimmed)
+        return "";
       let parsed;
       try {
         parsed = new URL(trimmed);
       } catch {
         return "";
       }
-      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+        return "";
       const protocol = parsed.protocol.toLowerCase();
       const hostname = parsed.hostname.toLowerCase();
       const port = parsed.port || (protocol === "https:" ? "443" : "80");
@@ -13157,7 +13348,8 @@ var init_xuiService = __esm({
     isSameTrustedPanelDestination = (candidateUrl, trustedUrl) => {
       const canonCandidate = canonicalizeXuiPanelUrl(candidateUrl);
       const canonTrusted = canonicalizeXuiPanelUrl(trustedUrl);
-      if (!canonCandidate || !canonTrusted) return false;
+      if (!canonCandidate || !canonTrusted)
+        return false;
       const idCandidate = computePanelIdentity(candidateUrl);
       const idTrusted = computePanelIdentity(trustedUrl);
       return Boolean(
@@ -13166,7 +13358,8 @@ var init_xuiService = __esm({
     };
     sanitizeUrlForLog = (rawUrl) => {
       const str = String(rawUrl || "").trim();
-      if (!str) return "[empty-url]";
+      if (!str)
+        return "[empty-url]";
       if (str.startsWith("/")) {
         return str.split("?")[0].split("#")[0] || "/";
       }
@@ -13179,7 +13372,8 @@ var init_xuiService = __esm({
     };
     sanitizeLogMessage = (input, extraSecrets = []) => {
       let text = String(input ?? "").trim();
-      if (!text) return "Unknown error";
+      if (!text)
+        return "Unknown error";
       for (const secret of extraSecrets) {
         const s = String(secret || "").trim();
         if (s && s.length >= 3) {
@@ -13590,7 +13784,8 @@ var init_xuiService = __esm({
       const requestStartMs = Date.now();
       const operationDeadlineMs = requestStartMs + effectiveTimeoutMs;
       const getRemainingGetBudgetMs = (stage, minRequiredMs = 60) => {
-        if (method !== "GET") return effectiveTimeoutMs;
+        if (method !== "GET")
+          return effectiveTimeoutMs;
         const remaining = operationDeadlineMs - Date.now();
         if (remaining < minRequiredMs) {
           const timeoutErr = new Error(
@@ -13624,8 +13819,10 @@ var init_xuiService = __esm({
         }
       } catch (authErr) {
         if (method === "POST" && authErr && typeof authErr === "object") {
-          if (authErr.beforeExternalWrite === void 0) authErr.beforeExternalWrite = true;
-          if (authErr.xuiUncertain === void 0) authErr.xuiUncertain = false;
+          if (authErr.beforeExternalWrite === void 0)
+            authErr.beforeExternalWrite = true;
+          if (authErr.xuiUncertain === void 0)
+            authErr.xuiUncertain = false;
         }
         throw authErr;
       }
@@ -13699,8 +13896,10 @@ var init_xuiService = __esm({
             }
           } catch (reauthErr) {
             if (method === "POST" && reauthErr && typeof reauthErr === "object") {
-              if (reauthErr.beforeExternalWrite === void 0) reauthErr.beforeExternalWrite = true;
-              if (reauthErr.xuiUncertain === void 0) reauthErr.xuiUncertain = false;
+              if (reauthErr.beforeExternalWrite === void 0)
+                reauthErr.beforeExternalWrite = true;
+              if (reauthErr.xuiUncertain === void 0)
+                reauthErr.xuiUncertain = false;
             }
             throw reauthErr;
           }
@@ -13940,7 +14139,8 @@ var init_xuiService = __esm({
               );
               let total = c.totalGB || c.total || c.totalBytes || 0;
               const extractTraffic = (obj, type) => {
-                if (!obj) return 0;
+                if (!obj)
+                  return 0;
                 const val = obj[type] || obj[`${type}load`] || 0;
                 return typeof val === "number" ? val : parseFloat(val) || 0;
               };
@@ -13964,7 +14164,8 @@ var init_xuiService = __esm({
               const config = await getXuiConfig();
               const { baseUrl } = parseUrl(config.panelUrl);
               let expTimeMs = c.expiryTime || 0;
-              if (expTimeMs > 0 && expTimeMs < 1e10) expTimeMs = expTimeMs * 1e3;
+              if (expTimeMs > 0 && expTimeMs < 1e10)
+                expTimeMs = expTimeMs * 1e3;
               const isExpired = c.enable === false || expTimeMs > 0 && expTimeMs <= Date.now() || expTimeMs < 0;
               const isClientEnabled = c.enable !== false && !isExpired;
               return {
@@ -14012,7 +14213,8 @@ var init_xuiService = __esm({
     };
     getTrafficUsage = async (email) => {
       const client = await getClientByEmail(email);
-      if (!client) return null;
+      if (!client)
+        return null;
       return {
         up: client.upload,
         down: client.download,
@@ -14021,7 +14223,8 @@ var init_xuiService = __esm({
     };
     getSubscriptionUriHelper = async (email) => {
       const client = await getClientByEmail(email);
-      if (!client || !client.subId) return null;
+      if (!client || !client.subId)
+        return null;
       try {
         const config = await getXuiConfig();
         const { baseUrl, basePath } = parseUrl(config.panelUrl);
@@ -14119,7 +14322,8 @@ var init_xuiService = __esm({
             freshInboundsList = inbounds;
           }
           for (const inbound of freshInboundsList) {
-            if (Number(inbound.id) !== Number(locatedInboundId)) continue;
+            if (Number(inbound.id) !== Number(locatedInboundId))
+              continue;
             let settingsObj = {};
             try {
               const rawSettings = inbound.settings;
@@ -14677,7 +14881,8 @@ var init_xuiService = __esm({
             }) || enabledTemplates.find((item) => {
               const docName = String(item.package_name || item.name || "").trim().toLowerCase();
               const docNormalized = docName.replace(/[^a-z0-9]/g, "");
-              if (docNormalized === targetNormalized) return true;
+              if (docNormalized === targetNormalized)
+                return true;
               if (docNormalized.length > 5 && targetNormalized.length > 5) {
                 return docNormalized.includes(targetNormalized) || targetNormalized.includes(docNormalized);
               }
@@ -14734,7 +14939,8 @@ var init_xuiService = __esm({
         const reality = streamObj.realitySettings || streamObj.realitySettings?.settings || {};
         const settings = reality.settings || reality;
         const pbk = settings.publicKey || reality.publicKey || "";
-        if (pbk) params.set("pbk", pbk);
+        if (pbk)
+          params.set("pbk", pbk);
         const shortIds = settings.shortIds || reality.shortIds;
         if (Array.isArray(shortIds) && shortIds.length > 0 && shortIds[0]) {
           params.set("sid", shortIds[0]);
@@ -14742,16 +14948,20 @@ var init_xuiService = __esm({
           params.set("sid", shortIds);
         }
         const fp = settings.fingerprint || reality.fingerprint || "chrome";
-        if (fp) params.set("fp", fp);
+        if (fp)
+          params.set("fp", fp);
         const flow = settings.flow || reality.flow || "xtls-rprx-vision";
-        if (flow) params.set("flow", flow);
+        if (flow)
+          params.set("flow", flow);
       } else if (security === "tls") {
         const tls = streamObj.tlsSettings || {};
         const fp = tls.fingerprint || "chrome";
-        if (fp) params.set("fp", fp);
+        if (fp)
+          params.set("fp", fp);
         if (tls.alpn) {
           const alpnStr = Array.isArray(tls.alpn) ? tls.alpn.join(",") : String(tls.alpn);
-          if (alpnStr) params.set("alpn", alpnStr);
+          if (alpnStr)
+            params.set("alpn", alpnStr);
         }
       }
       let wsObj = streamObj.wsSettings || {};
@@ -14789,11 +14999,14 @@ var init_xuiService = __esm({
         wsHost = wsObj.host || wsObj.Host;
       }
       if (network === "ws" || wsPath || wsHost) {
-        if (wsPath) params.set("path", wsPath);
-        if (wsHost) params.set("host", wsHost);
+        if (wsPath)
+          params.set("path", wsPath);
+        if (wsHost)
+          params.set("host", wsHost);
       } else if (network === "grpc") {
         const grpc = streamObj.grpcSettings || {};
-        if (grpc.serviceName) params.set("serviceName", grpc.serviceName);
+        if (grpc.serviceName)
+          params.set("serviceName", grpc.serviceName);
       }
       const sni = (templateSni || "").trim();
       if (sni) {
@@ -14813,17 +15026,20 @@ var init_xuiService = __esm({
     isPanelDeletionSyncFlagEnabled = () => String(process.env.PANEL_DELETION_SYNC_ENABLED || "false").trim().toLowerCase() === "true";
     getPanelDeletionSyncIntervalMs = () => {
       const raw = Number(process.env.PANEL_DELETION_SYNC_INTERVAL_MS);
-      if (!Number.isFinite(raw) || raw <= 0) return 12e4;
+      if (!Number.isFinite(raw) || raw <= 0)
+        return 12e4;
       return Math.max(3e4, Math.min(Math.floor(raw), 36e5));
     };
     getPanelDeletionSyncMaxDeletesPerCycle = () => {
       const raw = Number(process.env.PANEL_DELETION_SYNC_MAX_DELETES_PER_CYCLE);
-      if (!Number.isFinite(raw) || raw <= 0) return 10;
+      if (!Number.isFinite(raw) || raw <= 0)
+        return 10;
       return Math.max(1, Math.min(Math.floor(raw), 500));
     };
     getPanelDeletionSyncMaxMissingRatio = () => {
       const raw = Number(process.env.PANEL_DELETION_SYNC_MAX_MISSING_RATIO);
-      if (!Number.isFinite(raw) || raw <= 0 || raw > 1) return 0.25;
+      if (!Number.isFinite(raw) || raw <= 0 || raw > 1)
+        return 0.25;
       return raw;
     };
     isMissingSchemaOrRpcError = (err) => {
@@ -14941,7 +15157,8 @@ var init_xuiService = __esm({
         const effectiveOrderLockOwnerId = options?.heldOrderLockOwnerId || acquiredLockOwnerId;
         const shouldVerifyOrderLock = Boolean(ownsDurableLock || options?.heldOrderLockOwnerId);
         const assertOrderLockStillHeld = async (stage) => {
-          if (!shouldVerifyOrderLock) return;
+          if (!shouldVerifyOrderLock)
+            return;
           if (!durableOperationKey || !effectiveOrderLockOwnerId) {
             const missingErr = new Error(
               `Missing durable order lock ownership for '${durableOperationKey || order.id}' (${stage}).`
@@ -14986,7 +15203,8 @@ var init_xuiService = __esm({
             existingGrantRow = grantRow;
           } else if (!grantSelErr && !grantRow) {
             const { data: byOrderGrant } = await dbClient.from("vpn_entitlement_grants").select("*").eq("order_id", order.id).maybeSingle();
-            if (byOrderGrant) existingGrantRow = byOrderGrant;
+            if (byOrderGrant)
+              existingGrantRow = byOrderGrant;
           } else if (grantSelErr && !isMissingSchemaOrRpcError(grantSelErr)) {
             throw new Error(`Failed to read vpn_entitlement_grants: ${grantSelErr.message}`);
           }
@@ -15257,13 +15475,15 @@ var init_xuiService = __esm({
         }
         if (!existingAcc && order.id) {
           const { data: d1, error: e1 } = await dbClient.from("vpn_accounts").select("*").eq("order_id", order.id).maybeSingle();
-          if (e1) console.warn("[3X-UI Provisioning DB] vpn_accounts select by order_id notice:", e1);
+          if (e1)
+            console.warn("[3X-UI Provisioning DB] vpn_accounts select by order_id notice:", e1);
           existingAcc = d1;
           console.log("Lookup by order_id:", d1);
         }
         if (!existingAcc && isTrialOrder && validUserId) {
           const { data: d1, error: e1 } = await dbClient.from("vpn_accounts").select("*").eq("user_id", validUserId).eq("is_trial", true).maybeSingle();
-          if (e1) console.warn("[3X-UI Provisioning DB] vpn_accounts select by trial/user notice:", e1);
+          if (e1)
+            console.warn("[3X-UI Provisioning DB] vpn_accounts select by trial/user notice:", e1);
           existingAcc = d1;
           console.log("Lookup by trial:", d1);
         }
@@ -15392,7 +15612,8 @@ var init_xuiService = __esm({
           } else {
             const { data: insertedGrant, error } = await dbClient.from("vpn_entitlement_grants").insert({ ...preGrantPayload, created_at: prePersistNowIso }).select("id").maybeSingle();
             grantWriteErr = error;
-            if (insertedGrant?.id) authoritativeGrantId = insertedGrant.id;
+            if (insertedGrant?.id)
+              authoritativeGrantId = insertedGrant.id;
           }
           if (grantWriteErr) {
             if (isMissingSchemaOrRpcError(grantWriteErr) && !isProvisionalActivation && !isAutoActivateNewOrdersFlagEnabled()) {
@@ -15537,10 +15758,14 @@ var init_xuiService = __esm({
               console.log(
                 `[3X-UI Provisioning] Reconciled existing live 3X-UI client ${uuid} on inbound ${inboundId} (staleLockRecovered=${staleLockRecovered}). Adopting without duplicate 3X-UI write.`
               );
-              if (matchedExistingClient?.subId) subId = String(matchedExistingClient.subId);
-              if (matchedExistingClient?.email) remark = String(matchedExistingClient.email);
-              if (Number(matchedExistingClient?.expiryTime || 0) > 0) expiryMs = Number(matchedExistingClient.expiryTime);
-              if (matchedExistingClient?.totalGB !== void 0) totalBytes = Number(matchedExistingClient.totalGB);
+              if (matchedExistingClient?.subId)
+                subId = String(matchedExistingClient.subId);
+              if (matchedExistingClient?.email)
+                remark = String(matchedExistingClient.email);
+              if (Number(matchedExistingClient?.expiryTime || 0) > 0)
+                expiryMs = Number(matchedExistingClient.expiryTime);
+              if (matchedExistingClient?.totalGB !== void 0)
+                totalBytes = Number(matchedExistingClient.totalGB);
               xuiWriteConfirmed = true;
               return;
             }
@@ -15725,7 +15950,8 @@ var init_xuiService = __esm({
             const readBackClient = await getClientByEmailCall(remark);
             if (readBackClient && readBackClient.uuid && String(readBackClient.uuid).trim().toLowerCase() === String(uuid).trim().toLowerCase()) {
               uuid = readBackClient.uuid;
-              if (readBackClient.subId) subId = readBackClient.subId;
+              if (readBackClient.subId)
+                subId = readBackClient.subId;
             } else if (!foundClient) {
               console.error(`[3X-UI Provisioning] Verification failed: client '${remark}' (UUID: ${uuid}) was not persisted in inbound ${inboundId}. Aborting order completion.`);
               throw new Error(`3X-UI panel update did not persist client configuration on inbound ${inboundId}. Order was not marked completed.`);
@@ -15780,12 +16006,14 @@ var init_xuiService = __esm({
         let existingConfig = null;
         if (order.id) {
           const { data: cData, error: cErr } = await dbClient.from("vpn_configs").select("id").eq("order_id", order.id).maybeSingle();
-          if (cErr) console.warn("[3X-UI Provisioning DB] vpn_configs select by order_id notice:", cErr);
+          if (cErr)
+            console.warn("[3X-UI Provisioning DB] vpn_configs select by order_id notice:", cErr);
           existingConfig = cData;
         }
         if (!existingConfig && uuid) {
           const { data: cByUuid } = await dbClient.from("vpn_configs").select("id").eq("uuid", uuid).maybeSingle();
-          if (cByUuid) existingConfig = cByUuid;
+          if (cByUuid)
+            existingConfig = cByUuid;
         }
         const configPayload = {
           customer_uid: validUserId,
@@ -16221,7 +16449,8 @@ var init_xuiService = __esm({
         }
         const { data: otherOrders } = await dbClient.from("orders").select("id, status, payment_status").eq("client_uuid", clientUuid);
         const hasOtherPaidOrder = (otherOrders || []).some((o) => {
-          if (String(o.id) === String(order.id)) return false;
+          if (String(o.id) === String(order.id))
+            return false;
           const st = String(o.status || "").toLowerCase().trim();
           const ps = String(o.payment_status || "").toLowerCase().trim();
           return st === "completed" || st === "active" || st === "approved" || ps === "paid";
@@ -16295,7 +16524,8 @@ var init_xuiService = __esm({
                 try {
                   const res = await requestApiCall(`/panel/api/inbounds/get/${inboundId}`, "GET");
                   const obj = res?.obj || res;
-                  if (obj && typeof obj === "object" && obj.id !== void 0) return obj;
+                  if (obj && typeof obj === "object" && obj.id !== void 0)
+                    return obj;
                 } catch (_e) {
                 }
                 const list = await getInboundsCall(true);
@@ -16545,7 +16775,8 @@ var init_xuiService = __esm({
         try {
           const config = await getXuiConfig();
           const token = config.apiToken || config.password;
-          if (!token) return false;
+          if (!token)
+            return false;
           const endpointsToTry = [
             `/panel/api/inbounds/updateClient/${uuid}`,
             `/panel/api/clients/update/${uuid}`
@@ -16799,19 +17030,23 @@ var init_xuiService = __esm({
         if (cfgIdsToExpire.length > 0) {
           console.log(`[Trial Expiry Scheduler] Bulk updating ${cfgIdsToExpire.length} vpn_configs to 'expired'...`);
           const { error: cfgErr } = await dbClient.from("vpn_configs").update({ status: "expired", enabled: false, updated_at: expirationTimeIso }).in("id", cfgIdsToExpire);
-          if (cfgErr) console.error("[Trial Expiry Scheduler] Bulk update error for vpn_configs:", cfgErr.message || cfgErr);
+          if (cfgErr)
+            console.error("[Trial Expiry Scheduler] Bulk update error for vpn_configs:", cfgErr.message || cfgErr);
         }
         if (accOrderIdsToExpire.length > 0) {
           console.log(`[Trial Expiry Scheduler] Bulk updating ${accOrderIdsToExpire.length} vpn_accounts to 'expired'...`);
           const { error: accErr } = await dbClient.from("vpn_accounts").update({ status: "expired", enable: false, updated_at: expirationTimeIso }).in("order_id", accOrderIdsToExpire);
-          if (accErr) console.error("[Trial Expiry Scheduler] Bulk update error for vpn_accounts:", accErr.message || accErr);
+          if (accErr)
+            console.error("[Trial Expiry Scheduler] Bulk update error for vpn_accounts:", accErr.message || accErr);
         }
         if (ordIdsToExpire.length > 0) {
           console.log(`[Trial Expiry Scheduler] Bulk updating ${ordIdsToExpire.length} orders to 'expired'...`);
           const { error: ordErr } = await dbClient.from("orders").update({ status: "expired", payment_status: "Expired", updated_at: expirationTimeIso }).in("id", ordIdsToExpire);
-          if (ordErr) console.error("[Trial Expiry Scheduler] Bulk update error for orders by id:", ordErr.message || ordErr);
+          if (ordErr)
+            console.error("[Trial Expiry Scheduler] Bulk update error for orders by id:", ordErr.message || ordErr);
           const { error: ordErr2 } = await dbClient.from("orders").update({ status: "expired", payment_status: "Expired", updated_at: expirationTimeIso }).in("order_id", ordIdsToExpire);
-          if (ordErr2) console.error("[Trial Expiry Scheduler] Bulk update error for orders by order_id:", ordErr2.message || ordErr2);
+          if (ordErr2)
+            console.error("[Trial Expiry Scheduler] Bulk update error for orders by order_id:", ordErr2.message || ordErr2);
         }
       } catch (err) {
         console.error("[Cleanup Expired Trials] Error during trial cleanup execution:", err);
@@ -17167,7 +17402,8 @@ var init_xuiService = __esm({
     releaseCrossInstanceDeletionSyncLease = async (params) => {
       const { dbClient, ownerId, expectedLeaseVersion, completed, summary } = params;
       const nowMs = params.nowMs ?? Date.now();
-      if (!dbClient || typeof dbClient.from !== "function" || !ownerId) return false;
+      if (!dbClient || typeof dbClient.from !== "function" || !ownerId)
+        return false;
       try {
         const { data: current, error: readErr } = await dbClient.from("settings").select("id, data, updated_at").eq("id", PANEL_DELETION_SYNC_LEASE_KEY).maybeSingle();
         if (readErr || !current || current.data?.ownerId !== ownerId) {
@@ -17196,7 +17432,8 @@ var init_xuiService = __esm({
           current
         );
         const { data: updatedRows, error: updateErr } = await releaseQuery.select("id, data, updated_at");
-        if (updateErr) return false;
+        if (updateErr)
+          return false;
         const rows = Array.isArray(updatedRows) ? updatedRows : updatedRows ? [updatedRows] : [];
         return rows.length === 1 && rows[0]?.data?.leaseVersion === nextLeaseVersion;
       } catch {
@@ -17315,7 +17552,8 @@ var init_xuiService = __esm({
           for (const ib of inbounds) {
             let settingsObj = {};
             try {
-              if (ib.settings) settingsObj = typeof ib.settings === "string" ? JSON.parse(ib.settings) : ib.settings;
+              if (ib.settings)
+                settingsObj = typeof ib.settings === "string" ? JSON.parse(ib.settings) : ib.settings;
             } catch {
             }
             const clients = settingsObj.clients || [];
@@ -17449,7 +17687,8 @@ var init_xuiService = __esm({
           const stats = Array.isArray(ib.clientStats) ? ib.clientStats : [];
           for (const c of parsed.clients) {
             const normUuid = String(c?.id || "").trim().toLowerCase();
-            if (!normUuid) continue;
+            if (!normUuid)
+              continue;
             const cEmail = String(c?.email || "").trim().toLowerCase();
             const stat = stats.find((s) => s && s.email && String(s.email).trim().toLowerCase() === cEmail) || null;
             liveClientByUuid.set(normUuid, { inbound: ib, client: c, stat });
@@ -17541,8 +17780,10 @@ var init_xuiService = __esm({
         };
       }
       const distinctExternalPanel = configuredServers.find((s) => {
-        if (s?.is_active === false) return false;
-        if (!s?.panel_url) return false;
+        if (s?.is_active === false)
+          return false;
+        if (!s?.panel_url)
+          return false;
         const pid = computePanelIdentity(s.panel_url);
         return Boolean(pid && pid !== currentPanelId);
       });
@@ -17692,7 +17933,8 @@ var init_xuiService = __esm({
       };
     };
     loadConfiguredXuiServers = async (dbClient) => {
-      if (!dbClient || typeof dbClient.from !== "function") return [];
+      if (!dbClient || typeof dbClient.from !== "function")
+        return [];
       try {
         const res = await fetchAllTableRowsByPrimaryKeyCursor({
           dbClient,
@@ -17700,7 +17942,8 @@ var init_xuiService = __esm({
           selectColumns: "id, panel_url, is_active",
           primaryKeyColumn: "id"
         });
-        if (!res.ok) return [];
+        if (!res.ok)
+          return [];
         return res.rows;
       } catch {
         return [];
@@ -17709,7 +17952,8 @@ var init_xuiService = __esm({
     recordDeduplicatedSyncAuditLog = async (params) => {
       const { dbClient, userId, action, targetType, targetId, details } = params;
       const dedupeWindowHours = params.dedupeWindowHours ?? 24;
-      if (!dbClient || typeof dbClient.from !== "function") return false;
+      if (!dbClient || typeof dbClient.from !== "function")
+        return false;
       try {
         const cutoffIso = new Date(Date.now() - dedupeWindowHours * 60 * 60 * 1e3).toISOString();
         const { data: existing } = await dbClient.from("audit_logs").select("id").eq("action", action).eq("target_type", targetType).eq("target_id", targetId).gte("created_at", cutoffIso).limit(1);
@@ -17729,8 +17973,10 @@ var init_xuiService = __esm({
       }
     };
     isDefinitivePreCommitDeletionRpcError = (err) => {
-      if (!err) return false;
-      if (isMissingSchemaOrRpcError(err)) return true;
+      if (!err)
+        return false;
+      if (isMissingSchemaOrRpcError(err))
+        return true;
       const code = String(err?.code || "").trim().toUpperCase();
       const status = Number(err?.status ?? err?.statusCode ?? 0);
       if (code === "42501" || // insufficient_privilege
@@ -17751,8 +17997,10 @@ var init_xuiService = __esm({
       return false;
     };
     isAmbiguousDeletionRpcError = (err) => {
-      if (!err) return false;
-      if (isDefinitivePreCommitDeletionRpcError(err)) return false;
+      if (!err)
+        return false;
+      if (isDefinitivePreCommitDeletionRpcError(err))
+        return false;
       const code = String(err?.code || "").trim().toUpperCase();
       const status = Number(err?.status ?? err?.statusCode ?? 0);
       const name = String(err?.name || "").toLowerCase();
@@ -17782,7 +18030,8 @@ var init_xuiService = __esm({
           })
         ]);
       } finally {
-        if (timer) clearTimeout(timer);
+        if (timer)
+          clearTimeout(timer);
       }
     };
     reconcileClientPanelDeletionState = async (params) => {
@@ -18448,7 +18697,8 @@ var init_xuiService = __esm({
       }
       const nowMs = params.nowMs ?? Date.now();
       let expMs = Number(params.liveClient.expiryTime || 0);
-      if (expMs > 0 && expMs < 1e10) expMs *= 1e3;
+      if (expMs > 0 && expMs < 1e10)
+        expMs *= 1e3;
       if (expMs > 0 && expMs <= nowMs || expMs < 0) {
         return false;
       }
@@ -18498,7 +18748,8 @@ var init_xuiService = __esm({
         }
         try {
           const keysToCheck = [`client:${normUuid}`];
-          if (orderId) keysToCheck.push(`order:${orderId}`);
+          if (orderId)
+            keysToCheck.push(`order:${orderId}`);
           const { data: ops, error: opsErr } = await dbClient.from("provisioning_operations").select("operation_key, status").in("operation_key", keysToCheck).in("status", ["in_progress", "uncertain"]);
           if (opsErr && !isMissingSchemaOrRpcError(opsErr)) {
             return false;
@@ -18702,7 +18953,8 @@ var init_xuiService = __esm({
             const gu = String(g?.client_uuid || "").trim().toLowerCase();
             const gib = Number(g?.inbound_id);
             if (gu && Number.isInteger(gib) && gib > 0) {
-              if (!grantInboundsByUuid.has(gu)) grantInboundsByUuid.set(gu, /* @__PURE__ */ new Set());
+              if (!grantInboundsByUuid.has(gu))
+                grantInboundsByUuid.set(gu, /* @__PURE__ */ new Set());
               grantInboundsByUuid.get(gu).add(gib);
             }
           }
@@ -18710,7 +18962,8 @@ var init_xuiService = __esm({
         const groups = /* @__PURE__ */ new Map();
         const ensureGroup = (rawUuid) => {
           const norm = String(rawUuid || "").trim().toLowerCase();
-          if (!norm) return null;
+          if (!norm)
+            return null;
           let g = groups.get(norm);
           if (!g) {
             const grantInboundSet = grantInboundsByUuid.get(norm);
@@ -18742,29 +18995,35 @@ var init_xuiService = __esm({
         };
         for (const acc of accounts) {
           const g = ensureGroup(acc.uuid);
-          if (!g) continue;
+          if (!g)
+            continue;
           g.accounts.push(acc);
           const accOwner = String(acc.user_id || "").trim();
           if (accOwner) {
             g.distinctOwners.add(accOwner.toLowerCase());
-            if (!g.userId) g.userId = accOwner;
+            if (!g.userId)
+              g.userId = accOwner;
           } else {
             g.hasMissingOwnership = true;
           }
-          if (!g.userEmail && acc.email) g.userEmail = String(acc.email).trim().toLowerCase();
-          if (!g.orderId && acc.order_id) g.orderId = String(acc.order_id).trim();
+          if (!g.userEmail && acc.email)
+            g.userEmail = String(acc.email).trim().toLowerCase();
+          if (!g.orderId && acc.order_id)
+            g.orderId = String(acc.order_id).trim();
           if (acc.panel_identity) {
             const pid = String(acc.panel_identity).trim();
             if (pid) {
               g.distinctPanelIdentities.add(pid);
-              if (!g.panelIdentity) g.panelIdentity = pid;
+              if (!g.panelIdentity)
+                g.panelIdentity = pid;
             }
           }
           if (acc.server_id) {
             const sid = String(acc.server_id).trim();
             if (sid) {
               g.distinctServerIds.add(sid);
-              if (!g.serverId) g.serverId = sid;
+              if (!g.serverId)
+                g.serverId = sid;
             }
           }
           if (acc.created_at && (!g.createdAt || new Date(acc.created_at).getTime() > new Date(g.createdAt).getTime())) {
@@ -18778,7 +19037,8 @@ var init_xuiService = __esm({
         }
         for (const cfg of configs) {
           const g = ensureGroup(cfg.uuid);
-          if (!g) continue;
+          if (!g)
+            continue;
           g.configs.push(cfg);
           const ibId = Number(cfg.inbound_id);
           if (Number.isInteger(ibId) && ibId > 0) {
@@ -18792,11 +19052,13 @@ var init_xuiService = __esm({
           }
           if (cfgCustUid) {
             g.distinctOwners.add(cfgCustUid.toLowerCase());
-            if (!g.userId) g.userId = cfgCustUid;
+            if (!g.userId)
+              g.userId = cfgCustUid;
           }
           if (cfgUserId) {
             g.distinctOwners.add(cfgUserId.toLowerCase());
-            if (!g.userId) g.userId = cfgUserId;
+            if (!g.userId)
+              g.userId = cfgUserId;
           }
           if (!cfgCustUid && !cfgUserId) {
             g.hasMissingOwnership = true;
@@ -18804,19 +19066,22 @@ var init_xuiService = __esm({
           if (!g.userEmail && (cfg.customer_email || cfg.email)) {
             g.userEmail = String(cfg.customer_email || cfg.email).trim().toLowerCase();
           }
-          if (!g.orderId && cfg.order_id) g.orderId = String(cfg.order_id).trim();
+          if (!g.orderId && cfg.order_id)
+            g.orderId = String(cfg.order_id).trim();
           if (cfg.panel_identity) {
             const pid = String(cfg.panel_identity).trim();
             if (pid) {
               g.distinctPanelIdentities.add(pid);
-              if (!g.panelIdentity) g.panelIdentity = pid;
+              if (!g.panelIdentity)
+                g.panelIdentity = pid;
             }
           }
           if (cfg.server_id) {
             const sid = String(cfg.server_id).trim();
             if (sid) {
               g.distinctServerIds.add(sid);
-              if (!g.serverId) g.serverId = sid;
+              if (!g.serverId)
+                g.serverId = sid;
             }
           }
           if (cfg.created_at && (!g.createdAt || new Date(cfg.created_at).getTime() > new Date(g.createdAt).getTime())) {
@@ -18871,7 +19136,8 @@ var init_xuiService = __esm({
             }
             for (const acc of group.accounts) {
               const st = String(acc.status || "").trim().toLowerCase();
-              if (st === "deleted" || acc.deleted_from_panel_at) continue;
+              if (st === "deleted" || acc.deleted_from_panel_at)
+                continue;
               const updates = {};
               if (!acc.panel_identity && currentPanelIdentity) {
                 updates.panel_identity = currentPanelIdentity;
@@ -18907,7 +19173,8 @@ var init_xuiService = __esm({
             }
             for (const cfg of group.configs) {
               const st = String(cfg.status || "").trim().toLowerCase();
-              if (st === "deleted" || cfg.deleted_from_panel_at) continue;
+              if (st === "deleted" || cfg.deleted_from_panel_at)
+                continue;
               const updates = {};
               if (!cfg.panel_identity && currentPanelIdentity) {
                 updates.panel_identity = currentPanelIdentity;
@@ -19359,8 +19626,10 @@ var init_xuiService = __esm({
             };
           }
           if (verifyRes.confirmedDeleted) {
-            if (verifyRes.applied) deletedCount += 1;
-            if (verifyRes.reconciliationRequired) reconciliationFlaggedCount += 1;
+            if (verifyRes.applied)
+              deletedCount += 1;
+            if (verifyRes.reconciliationRequired)
+              reconciliationFlaggedCount += 1;
             details.push({
               clientUuid: group.clientUuid,
               outcome: "deleted",
@@ -19530,7 +19799,8 @@ var init_xuiService = __esm({
         return { success: true, message: responseMsg || "Traffic counter successfully reset in 3X-UI" };
       };
       const runBoundedPreResetVerification = async (lockAcquiredAtMs) => {
-        if (!options?.beforeResetUnderLocks) return;
+        if (!options?.beforeResetUnderLocks)
+          return;
         const leaseWindowMs = INBOUND_LOCK_LEASE_SECONDS * 1e3;
         const elapsedMs = Math.max(0, Date.now() - lockAcquiredAtMs);
         const safeLeaseBudgetMs = Math.max(1e3, Math.floor(leaseWindowMs * 0.5) - elapsedMs);
@@ -19592,7 +19862,8 @@ var init_xuiService = __esm({
           }
           throw verifyErr;
         } finally {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
+          if (timeoutHandle)
+            clearTimeout(timeoutHandle);
         }
       };
       const runUnderInboundLock = async (assertClientLockStillHeld) => {
@@ -20388,11 +20659,13 @@ var init_adminController = __esm({
           adminLabel: req.user?.email || "Website Admin",
           signal: req.timeoutSignal
         });
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         res.json({ success: true, ...result });
       } catch (error) {
         console.error("[AdminController] Order approval provisioning error:", error?.message || error);
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         const status = error?.statusCode === 409 ? 409 : error?.statusCode === 404 ? 404 : error?.statusCode === 503 ? 503 : error?.statusCode === 504 ? 504 : error?.statusCode === 403 ? 403 : 400;
         const message = status === 409 || status === 404 || status === 503 || status === 504 || status === 403 ? String(error?.message || "Unable to approve order.") : safeServerError(error, error?.message || "Provisioning template not found.");
         res.status(status).json({
@@ -20800,7 +21073,8 @@ var init_adminController = __esm({
           adminLabel: req.user?.email || "Website Admin",
           signal: req.timeoutSignal
         });
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         res.json({
           success: true,
           message: result.message || "Order rejected successfully",
@@ -20808,7 +21082,8 @@ var init_adminController = __esm({
         });
       } catch (error) {
         console.error("[AdminController] Order rejection error:", error?.message || error);
-        if (res.headersSent) return;
+        if (res.headersSent)
+          return;
         const status = error?.statusCode === 404 ? 404 : error?.statusCode === 409 ? 409 : error?.statusCode === 503 ? 503 : error?.statusCode === 504 ? 504 : error?.statusCode === 403 ? 403 : 500;
         res.status(status).json({
           success: false,
@@ -20983,7 +21258,8 @@ var CONSUMED_TOKEN_TTL_MS = 10 * 60 * 1e3;
 var consumedTokenHashes = /* @__PURE__ */ new Map();
 var inFlightTokenHashes = /* @__PURE__ */ new Set();
 function sanitizeEnvValue(raw) {
-  if (!raw || typeof raw !== "string") return "";
+  if (!raw || typeof raw !== "string")
+    return "";
   return raw.replace(/^['"]+|['"]+$/g, "").trim();
 }
 function normalizeHostname(raw) {
@@ -21005,10 +21281,12 @@ function cleanupExpiredTokenHashes() {
 function expandWithWwwCounterpart(hostnames) {
   const expanded = /* @__PURE__ */ new Set();
   for (const host of hostnames) {
-    if (!host) continue;
+    if (!host)
+      continue;
     expanded.add(host);
     const isLocalOrIp = host === "localhost" || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
-    if (isLocalOrIp || !host.includes(".")) continue;
+    if (isLocalOrIp || !host.includes("."))
+      continue;
     if (host.startsWith("www.")) {
       const apex = host.slice(4);
       if (apex && apex.includes(".")) {
@@ -21375,7 +21653,8 @@ function getClientIp(req) {
   return req.ip || req.socket?.remoteAddress || "unknown";
 }
 function pruneExpiredBuckets(now) {
-  if (now - lastPruneAt < 6e4 && buckets.size < 5e3) return;
+  if (now - lastPruneAt < 6e4 && buckets.size < 5e3)
+    return;
   lastPruneAt = now;
   for (const [key, entry] of buckets.entries()) {
     if (entry.resetAt <= now) {
@@ -21573,8 +21852,10 @@ var buildCustomerTrafficCacheKey = (params) => {
   const panelId = String(params.panelIdentity || "").trim();
   const uid = String(params.userUid || "").trim();
   const uuid = String(params.clientUuid || "").trim().toLowerCase();
-  if (!panelId || !uid || !uuid) return null;
-  if (params.hasVerifiedOwnership === false) return null;
+  if (!panelId || !uid || !uuid)
+    return null;
+  if (params.hasVerifiedOwnership === false)
+    return null;
   const recPanel = String(params.recordPanelIdentity || "").trim();
   if (recPanel && recPanel !== panelId) {
     return null;
@@ -21591,7 +21872,8 @@ var evictExpiredOrOverflowTrafficCacheEntries = (nowMs, maxEntries = CLIENT_TRAF
   }
   while (lastKnownClientTrafficByScope.size > maxEntries) {
     const oldestKey = lastKnownClientTrafficByScope.keys().next().value;
-    if (oldestKey === void 0) break;
+    if (oldestKey === void 0)
+      break;
     lastKnownClientTrafficByScope.delete(oldestKey);
   }
 };
@@ -21603,9 +21885,11 @@ var setScopedClientTrafficCacheEntry = (entry, nowMs, maxEntries = CLIENT_TRAFFI
   evictExpiredOrOverflowTrafficCacheEntries(nowMs, maxEntries);
 };
 var getScopedClientTrafficCacheEntry = (cacheKey, nowMs, expectedMutationSeq, maxEvictedEpoch = 0, mutationStatePresent = false) => {
-  if (!cacheKey) return void 0;
+  if (!cacheKey)
+    return void 0;
   const entry = lastKnownClientTrafficByScope.get(cacheKey);
-  if (!entry) return void 0;
+  if (!entry)
+    return void 0;
   if (nowMs - entry.updatedAtMs > CLIENT_TRAFFIC_CACHE_TTL_MS) {
     lastKnownClientTrafficByScope.delete(cacheKey);
     return void 0;
@@ -21621,7 +21905,8 @@ var getScopedClientTrafficCacheEntry = (cacheKey, nowMs, expectedMutationSeq, ma
 };
 var purgeClientTrafficCacheByUuid = (clientUuid) => {
   const normUuid = String(clientUuid || "").trim().toLowerCase();
-  if (!normUuid) return;
+  if (!normUuid)
+    return;
   for (const [k, entry] of Array.from(lastKnownClientTrafficByScope.entries())) {
     if (entry.clientUuid === normUuid) {
       lastKnownClientTrafficByScope.delete(k);
@@ -21634,7 +21919,8 @@ registerClientTrafficCacheInvalidator((clientUuid, reason, state) => {
     return;
   }
   const normUuid = String(clientUuid || "").trim().toLowerCase();
-  if (!normUuid) return;
+  if (!normUuid)
+    return;
   if (reason === "deleted") {
     purgeClientTrafficCacheByUuid(normUuid);
     return;
@@ -21664,7 +21950,8 @@ var raceWithTimeout = async (promise, timeoutMs, onTimeout) => {
   try {
     return await Promise.race([promise, timeoutPromise]);
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer)
+      clearTimeout(timer);
   }
 };
 var TRAFFIC_RESET_UNLIMITED_ONLY_MESSAGE = "Traffic reset is only available for eligible unlimited VPN packages.";
@@ -21672,8 +21959,10 @@ var FINITE_QUOTA_UNIT_REGEX = /(?:^|\b)(\d+(?:\.\d+)?)\s*(?:kb|mb|gb|tb|gib|mib|
 var FINITE_PACKAGE_SHORTHAND_REGEX = /\b(?:sim|router)[_\s-]?(?:100|200|500|1000|1tb|50|20|10|5|1)\b|\b(?:100|200|500)\s*g\b/i;
 var NEGATIVE_NUMBER_TOKEN_REGEX = /(?:^|[\s:(])-\d/;
 var parsePaymentMethodJsonSafe = (raw) => {
-  if (!raw) return {};
-  if (typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (!raw)
+    return {};
+  if (typeof raw === "object" && !Array.isArray(raw))
+    return raw;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (trimmed.startsWith("{")) {
@@ -21690,15 +21979,20 @@ var parsePaymentMethodJsonSafe = (raw) => {
   return {};
 };
 var classifyQuotaText = (raw) => {
-  if (raw === null || raw === void 0) return "unknown";
-  if (typeof raw === "boolean") return "invalid";
+  if (raw === null || raw === void 0)
+    return "unknown";
+  if (typeof raw === "boolean")
+    return "invalid";
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0) return "invalid";
-    if (raw > 0) return "finite";
+    if (!Number.isFinite(raw) || raw < 0)
+      return "invalid";
+    if (raw > 0)
+      return "finite";
     return "unknown";
   }
   const trimmed = String(raw).trim();
-  if (!trimmed) return "unknown";
+  if (!trimmed)
+    return "unknown";
   const lower = trimmed.toLowerCase();
   if (lower === "null" || lower === "undefined" || lower === "nan" || lower === "none" || lower === "n/a" || lower === "-" || lower.startsWith("-") || NEGATIVE_NUMBER_TOKEN_REGEX.test(lower)) {
     return "invalid";
@@ -21727,20 +22021,27 @@ var classifyQuotaText = (raw) => {
   return "unknown";
 };
 var classifyNumericQuotaBytes = (raw, options) => {
-  if (raw === null || raw === void 0 || raw === "") return "unknown";
-  if (typeof raw === "boolean") return "invalid";
+  if (raw === null || raw === void 0 || raw === "")
+    return "unknown";
+  if (typeof raw === "boolean")
+    return "invalid";
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0) return "invalid";
-    if (raw > 0) return "finite";
+    if (!Number.isFinite(raw) || raw < 0)
+      return "invalid";
+    if (raw > 0)
+      return "finite";
     return options?.allowZeroAsUnlimited ? "unlimited" : "unknown";
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (!trimmed) return "unknown";
+    if (!trimmed)
+      return "unknown";
     if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
       const num = Number(trimmed);
-      if (!Number.isFinite(num) || num < 0) return "invalid";
-      if (num > 0) return "finite";
+      if (!Number.isFinite(num) || num < 0)
+        return "invalid";
+      if (num > 0)
+        return "finite";
       return options?.allowZeroAsUnlimited ? "unlimited" : "unknown";
     }
     return classifyQuotaText(trimmed);
@@ -21752,8 +22053,10 @@ var parseTimestampToMsSafe = (raw) => {
     return null;
   }
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw === 0) return null;
-    if (raw < 0) return raw;
+    if (!Number.isFinite(raw) || raw === 0)
+      return null;
+    if (raw < 0)
+      return raw;
     return raw < 1e10 ? raw * 1e3 : raw;
   }
   if (raw instanceof Date) {
@@ -21762,11 +22065,14 @@ var parseTimestampToMsSafe = (raw) => {
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (!trimmed || trimmed === "0") return null;
+    if (!trimmed || trimmed === "0")
+      return null;
     if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
       const num = Number(trimmed);
-      if (!Number.isFinite(num) || num === 0) return null;
-      if (num < 0) return num;
+      if (!Number.isFinite(num) || num === 0)
+        return null;
+      if (num < 0)
+        return num;
       return num < 1e10 ? num * 1e3 : num;
     }
     const parsed = new Date(trimmed).getTime();
@@ -21775,16 +22081,19 @@ var parseTimestampToMsSafe = (raw) => {
   return null;
 };
 var getEntitlementRecordTimestampMs = (rec) => {
-  if (!rec || typeof rec !== "object") return 0;
+  if (!rec || typeof rec !== "object")
+    return 0;
   const candidates = [rec.verified_at, rec.activated_at, rec.updated_at, rec.created_at];
   for (const c of candidates) {
     const ts = parseTimestampToMsSafe(c);
-    if (ts !== null && ts > 0) return ts;
+    if (ts !== null && ts > 0)
+      return ts;
   }
   return 0;
 };
 var isTrialEntitlementRecord = (rec, pmJson) => {
-  if (!rec || typeof rec !== "object") return false;
+  if (!rec || typeof rec !== "object")
+    return false;
   const pm = pmJson || parsePaymentMethodJsonSafe(rec.payment_method);
   const orderIdStr = String(rec.order_id || rec.orderId || "").trim().toUpperCase();
   const pkgType = String(rec.package_type || rec.packageType || pm.package_type || pm.packageType || "").toLowerCase();
@@ -21848,7 +22157,8 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
   }
   effectiveGrants.sort((a, b) => {
     const diff = getEntitlementRecordTimestampMs(b) - getEntitlementRecordTimestampMs(a);
-    if (diff !== 0) return diff;
+    if (diff !== 0)
+      return diff;
     const aIsRenewal = String(a.grant_type || "").toLowerCase() === "renewal" ? 1 : 0;
     const bIsRenewal = String(b.grant_type || "").toLowerCase() === "renewal" ? 1 : 0;
     return bIsRenewal - aIsRenewal;
@@ -21889,7 +22199,8 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
   }
   nonRejectedOrders.sort((a, b) => {
     const diff = getEntitlementRecordTimestampMs(b) - getEntitlementRecordTimestampMs(a);
-    if (diff !== 0) return diff;
+    if (diff !== 0)
+      return diff;
     const aPreferred = preferredOrderIds.has(String(a.id || "").trim()) || preferredOrderIds.has(String(a.order_id || "").trim()) ? 1 : 0;
     const bPreferred = preferredOrderIds.has(String(b.id || "").trim()) || preferredOrderIds.has(String(b.order_id || "").trim()) ? 1 : 0;
     return bPreferred - aPreferred;
@@ -21913,7 +22224,8 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
     );
   }
   const checkDbRowState = (row, rowName) => {
-    if (!row) return null;
+    if (!row)
+      return null;
     if (row.deleted_from_panel_at) {
       return deny(`${rowName}_deleted`);
     }
@@ -21934,9 +22246,11 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
     return null;
   };
   const accStateBlock = checkDbRowState(vpnAccount, "vpn_account");
-  if (accStateBlock) return accStateBlock;
+  if (accStateBlock)
+    return accStateBlock;
   const cfgStateBlock = checkDbRowState(vpnConfig, "vpn_config");
-  if (cfgStateBlock) return cfgStateBlock;
+  if (cfgStateBlock)
+    return cfgStateBlock;
   if (!input.panelReachable || !input.liveInbound || !input.liveClient) {
     return deny("panel_unverified");
   }
@@ -22044,7 +22358,8 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
         { name: "traffic_limit", val: vpnConfig.traffic_limit }
       ];
       for (const f of cfgQuotaFields) {
-        if (f.val === void 0 || f.val === null || String(f.val).trim() === "") continue;
+        if (f.val === void 0 || f.val === null || String(f.val).trim() === "")
+          continue;
         const cls = typeof f.val === "number" ? classifyNumericQuotaBytes(f.val, { allowZeroAsUnlimited: false }) : classifyQuotaText(f.val);
         if (cls === "finite" || cls === "invalid") {
           conflictReasons.push(`vpn_config_${f.name}_${cls}`);
@@ -22085,7 +22400,8 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
       pm.dataGB
     ];
     for (const val of numericOrderFields) {
-      if (val === void 0 || val === null || val === "") continue;
+      if (val === void 0 || val === null || val === "")
+        continue;
       const cls = classifyNumericQuotaBytes(val, { allowZeroAsUnlimited: false });
       if (cls === "finite" || cls === "invalid") {
         conflictReasons.push(`order_numeric_quota_${cls}`);
@@ -22101,7 +22417,8 @@ var evaluateCustomerTrafficResetEligibility = (input) => {
       pm.quota
     ];
     for (const val of textOrderQuotaFields) {
-      if (val === void 0 || val === null || String(val).trim() === "") continue;
+      if (val === void 0 || val === null || String(val).trim() === "")
+        continue;
       const cls = classifyQuotaText(val);
       if (cls === "finite" || cls === "invalid") {
         conflictReasons.push(`order_text_quota_${cls}`);
@@ -22197,9 +22514,11 @@ var evaluateVpnClientStatus = (input) => {
 };
 var REJECTED_VPN_CUSTOMER_MESSAGE = "Your VPN has been disabled because your payment was rejected. Please contact support for assistance.";
 var sanitizeRejectionReasonForCustomer = (raw) => {
-  if (raw === null || raw === void 0) return null;
+  if (raw === null || raw === void 0)
+    return null;
   let cleaned = String(raw).replace(/<[^>]*>/g, " ").replace(/[\u0000-\u001F\u007F]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!cleaned) return null;
+  if (!cleaned)
+    return null;
   const unsafePattern = /(vless:\/\/|vmess:\/\/|trojan:\/\/|ss:\/\/|hysteria|https?:\/\/|bearer\s+[a-z0-9._-]+|select\s+.+\s+from|insert\s+into|update\s+.+\s+set|delete\s+from|postgres|supabase|3x-?ui|econnrefused|etimedout|stack\s*trace|error:\s*at\s|password\s*[:=]|secret\s*[:=]|token\s*[:=]|api_?key\s*[:=]|service_role|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
   if (unsafePattern.test(cleaned)) {
     return null;
@@ -22210,7 +22529,8 @@ var sanitizeRejectionReasonForCustomer = (raw) => {
   return cleaned;
 };
 var isOrderRejectedOrRevoked = (ord, grantStatus) => {
-  if (!ord || typeof ord !== "object") return false;
+  if (!ord || typeof ord !== "object")
+    return false;
   const rawStatus = String(ord.status || "").toLowerCase().trim();
   const rawPayStatus = String(ord.payment_status || "").toLowerCase().trim();
   const provStatus = String(ord.provisioning_status || "").toLowerCase().trim();
@@ -22219,10 +22539,12 @@ var isOrderRejectedOrRevoked = (ord, grantStatus) => {
 };
 var extractUuidFromVlessUri = (rawUrl) => {
   const trimmed = String(rawUrl || "").trim();
-  if (!trimmed || !trimmed.toLowerCase().startsWith("vless://")) return "";
+  if (!trimmed || !trimmed.toLowerCase().startsWith("vless://"))
+    return "";
   const withoutScheme = trimmed.slice("vless://".length);
   const atIdx = withoutScheme.indexOf("@");
-  if (atIdx <= 0) return "";
+  if (atIdx <= 0)
+    return "";
   return withoutScheme.slice(0, atIdx).trim().toLowerCase();
 };
 var REJECTED_UUID_PLACEHOLDERS = /* @__PURE__ */ new Set([
@@ -22237,9 +22559,12 @@ var REJECTED_UUID_PLACEHOLDERS = /* @__PURE__ */ new Set([
 ]);
 var isWellFormedRejectedCandidateUuid = (raw) => {
   const norm = String(raw || "").trim().toLowerCase();
-  if (!norm || norm.length < 6 || norm.length > 128) return false;
-  if (REJECTED_UUID_PLACEHOLDERS.has(norm)) return false;
-  if (/[\s@/?#]/.test(norm) || norm.includes("://")) return false;
+  if (!norm || norm.length < 6 || norm.length > 128)
+    return false;
+  if (REJECTED_UUID_PLACEHOLDERS.has(norm))
+    return false;
+  if (/[\s@/?#]/.test(norm) || norm.includes("://"))
+    return false;
   return /^[a-z0-9][a-z0-9._:-]{4,126}[a-z0-9]$/i.test(norm);
 };
 var buildRejectedVpnDisplayConfig = (ord, grant, verification) => {
@@ -22364,7 +22689,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
     return err;
   };
   const isConfirmedMissingColumnError3 = (err, tableName, columnName) => {
-    if (!err) return false;
+    if (!err)
+      return false;
     const code = String(err?.code || "").trim().toUpperCase();
     const message = String(err?.message || err?.details || err?.hint || "").toLowerCase();
     const normTable = tableName.toLowerCase();
@@ -22375,7 +22701,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
       return false;
     }
     const mentionsExactColumn = message.includes(`${normTable}.${normCol}`) || message.includes(`"${normCol}" of relation "${normTable}"`) || message.includes(`'${normCol}' column of '${normTable}'`) || message.includes(`column "${normCol}" does not exist`) || message.includes(`column ${normCol} does not exist`);
-    if (!mentionsExactColumn) return false;
+    if (!mentionsExactColumn)
+      return false;
     if (code === "42703" || code === "PGRST204") {
       return true;
     }
@@ -22395,7 +22722,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
     try {
       return await Promise.race([fn(), timeoutPromise]);
     } finally {
-      if (timer) clearTimeout(timer);
+      if (timer)
+        clearTimeout(timer);
     }
   };
   const inboundMap = /* @__PURE__ */ new Map();
@@ -22410,7 +22738,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
   const nonDeletedActiveOrderIds = /* @__PURE__ */ new Set();
   const recordInboundForUuidAndOrder = (normUuid, orderId, rawIbId) => {
     const ibId = Number(rawIbId);
-    if (Number.isNaN(ibId) || ibId <= 0) return;
+    if (Number.isNaN(ibId) || ibId <= 0)
+      return;
     if (normUuid) {
       const existingIb = recordedInboundByUuid.get(normUuid);
       if (existingIb !== void 0 && existingIb !== ibId) {
@@ -22432,7 +22761,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
     }
   };
   const recordOwnershipMetadata = (normUuid, candidateUids, rawPanelIdentity) => {
-    if (!normUuid) return;
+    if (!normUuid)
+      return;
     const nonEmptyUids = Array.from(
       new Set(
         candidateUids.map((u) => String(u || "").trim()).filter(Boolean)
@@ -22462,36 +22792,47 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
     }
   };
+  const [
+    vpnConfigsByCustomerUidRes,
+    ordersByUidRes,
+    ordersByEmailRes,
+    vpnAccountsByUidRes
+  ] = await Promise.all([
+    userUid ? runRequiredCustomerStage(
+      "vpn_configs_query",
+      () => db.from("vpn_configs").select("*").eq("customer_uid", userUid)
+    ).catch((e) => {
+      throw createCustomerQueryFailureError("vpn_configs_query", e);
+    }) : Promise.resolve(null),
+    userUid ? runRequiredCustomerStage(
+      "orders_by_uid_query",
+      () => db.from("orders").select("*").eq("customer_id", userUid)
+    ).catch((e) => {
+      throw createCustomerQueryFailureError("orders_by_uid_query", e);
+    }) : Promise.resolve(null),
+    userEmail ? runRequiredCustomerStage(
+      "orders_by_email_query",
+      () => db.from("orders").select("*").ilike("email", userEmail)
+    ).catch((e) => {
+      throw createCustomerQueryFailureError("orders_by_email_query", e);
+    }) : Promise.resolve(null),
+    userUid ? runRequiredCustomerStage("vpn_accounts_by_uid_query", () => {
+      const q = db.from("vpn_accounts").select("*").eq("user_id", userUid);
+      return typeof q?.order === "function" ? q.order("created_at", { ascending: false }) : q;
+    }).catch((e) => {
+      throw createCustomerQueryFailureError("vpn_accounts_by_uid_query", e);
+    }) : Promise.resolve(null)
+  ]);
   const vpnConfigsMap = /* @__PURE__ */ new Map();
   if (userUid) {
-    try {
-      const [byCustomerUidRes, byUserIdRes] = await runRequiredCustomerStage(
-        "vpn_configs_query",
-        () => Promise.all([
-          db.from("vpn_configs").select("*").eq("customer_uid", userUid),
-          db.from("vpn_configs").select("*").eq("user_id", userUid)
-        ])
-      );
-      if (byCustomerUidRes?.error) {
-        throw createCustomerQueryFailureError("vpn_configs_customer_uid", byCustomerUidRes.error);
-      }
-      const userIdMissingColumnOnly = Boolean(
-        byUserIdRes?.error && isConfirmedMissingColumnError3(byUserIdRes.error, "vpn_configs", "user_id")
-      );
-      if (byUserIdRes?.error && !userIdMissingColumnOnly) {
-        throw createCustomerQueryFailureError("vpn_configs_user_id", byUserIdRes.error);
-      }
-      const combinedCfgs = [
-        ...Array.isArray(byCustomerUidRes?.data) ? byCustomerUidRes.data : [],
-        ...!userIdMissingColumnOnly && Array.isArray(byUserIdRes?.data) ? byUserIdRes.data : []
-      ];
-      combinedCfgs.forEach((cfg) => {
-        const key = String(cfg.id || cfg.uuid || cfg.order_id || Math.random());
-        vpnConfigsMap.set(key, cfg);
-      });
-    } catch (e) {
-      throw createCustomerQueryFailureError("vpn_configs_query", e);
+    if (vpnConfigsByCustomerUidRes?.error) {
+      throw createCustomerQueryFailureError("vpn_configs_customer_uid", vpnConfigsByCustomerUidRes.error);
     }
+    const fetchedCfgs = Array.isArray(vpnConfigsByCustomerUidRes?.data) ? vpnConfigsByCustomerUidRes.data : [];
+    fetchedCfgs.forEach((cfg) => {
+      const key = String(cfg.id || cfg.uuid || cfg.order_id || Math.random());
+      vpnConfigsMap.set(key, cfg);
+    });
   }
   const vpnConfigsData = Array.from(vpnConfigsMap.values());
   const confirmedDeletedUuids = /* @__PURE__ */ new Set();
@@ -22513,8 +22854,10 @@ var getMyConfigs = async (uid, email, _token, options) => {
       cfgOwnerUids.length > 1 || userUid && cfgOwnerUids.some((u) => u !== userUid)
     );
     if (hasCfgOwnerConflict) {
-      if (normUuid) conflictingOwnershipUuids.add(normUuid);
-      if (ordIdStr) conflictingOwnershipOrderIds.add(ordIdStr);
+      if (normUuid)
+        conflictingOwnershipUuids.add(normUuid);
+      if (ordIdStr)
+        conflictingOwnershipOrderIds.add(ordIdStr);
     }
     if (normUuid) {
       if (vpnConfigByUuid.has(normUuid)) {
@@ -22547,7 +22890,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
       nonDeletedLinkedUuids.add(normUuid);
     }
     if (!isDeleted && (cfgStatus === "rejected" || cfgStatus === "cancelled" || cfgStatus === "pending" || cfgStatus === "revoked")) {
-      if (normUuid) blockedNonActiveUuids.add(normUuid);
+      if (normUuid)
+        blockedNonActiveUuids.add(normUuid);
     } else if (ordIdStr && !isDeleted && (cfgStatus === "active" || cfgStatus === "enabled" || cfgStatus === "approved" || cfgStatus === "disabled" || cfgStatus === "expired")) {
       nonDeletedActiveOrderIds.add(ordIdStr);
     }
@@ -22555,53 +22899,40 @@ var getMyConfigs = async (uid, email, _token, options) => {
   });
   const ordersById = /* @__PURE__ */ new Map();
   if (userUid) {
-    try {
-      const ordersByUidRes = await runRequiredCustomerStage(
-        "orders_by_uid_query",
-        () => db.from("orders").select("*").eq("customer_id", userUid)
-      );
-      if (ordersByUidRes?.error) {
-        throw createCustomerQueryFailureError("orders_by_uid_query", ordersByUidRes.error);
-      }
-      const ordersByUid = ordersByUidRes?.data;
-      if (Array.isArray(ordersByUid)) {
-        ordersByUid.forEach((ord) => {
-          const key = String(ord.id || ord.order_id || Math.random());
-          ordersById.set(key, ord);
-        });
-      }
-    } catch (e) {
-      throw createCustomerQueryFailureError("orders_by_uid_query", e);
+    if (ordersByUidRes?.error) {
+      throw createCustomerQueryFailureError("orders_by_uid_query", ordersByUidRes.error);
+    }
+    const ordersByUid = ordersByUidRes?.data;
+    if (Array.isArray(ordersByUid)) {
+      ordersByUid.forEach((ord) => {
+        const key = String(ord.id || ord.order_id || Math.random());
+        ordersById.set(key, ord);
+      });
     }
   }
   if (userEmail) {
-    try {
-      const ordersByEmailRes = await runRequiredCustomerStage(
-        "orders_by_email_query",
-        () => db.from("orders").select("*").ilike("email", userEmail)
-      );
-      if (ordersByEmailRes?.error) {
-        throw createCustomerQueryFailureError("orders_by_email_query", ordersByEmailRes.error);
-      }
-      const ordersByEmail = ordersByEmailRes?.data;
-      if (Array.isArray(ordersByEmail)) {
-        ordersByEmail.forEach((ord) => {
-          const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
-          const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || "").trim().toLowerCase();
-          if (userUid && docUid && docUid !== userUid) {
-            if (cUuid) conflictingOwnershipUuids.add(cUuid);
-            if (ord.id) conflictingOwnershipOrderIds.add(String(ord.id).trim());
-            if (ord.order_id) conflictingOwnershipOrderIds.add(String(ord.order_id).trim());
-            return;
-          }
-          if (!userUid || !docUid || docUid === userUid) {
-            const key = String(ord.id || ord.order_id || Math.random());
-            ordersById.set(key, ord);
-          }
-        });
-      }
-    } catch (e) {
-      throw createCustomerQueryFailureError("orders_by_email_query", e);
+    if (ordersByEmailRes?.error) {
+      throw createCustomerQueryFailureError("orders_by_email_query", ordersByEmailRes.error);
+    }
+    const ordersByEmail = ordersByEmailRes?.data;
+    if (Array.isArray(ordersByEmail)) {
+      ordersByEmail.forEach((ord) => {
+        const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
+        const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || "").trim().toLowerCase();
+        if (userUid && docUid && docUid !== userUid) {
+          if (cUuid)
+            conflictingOwnershipUuids.add(cUuid);
+          if (ord.id)
+            conflictingOwnershipOrderIds.add(String(ord.id).trim());
+          if (ord.order_id)
+            conflictingOwnershipOrderIds.add(String(ord.order_id).trim());
+          return;
+        }
+        if (!userUid || !docUid || docUid === userUid) {
+          const key = String(ord.id || ord.order_id || Math.random());
+          ordersById.set(key, ord);
+        }
+      });
     }
   }
   const allOrders = Array.from(ordersById.values());
@@ -22627,7 +22958,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
   const grantsByUuid = /* @__PURE__ */ new Map();
   const grantsByOrderIdList = /* @__PURE__ */ new Map();
   const registerGrantRow = (g) => {
-    if (!g || typeof g !== "object") return;
+    if (!g || typeof g !== "object")
+      return;
     const gType = String(g.grant_type || "new_order").toLowerCase().trim();
     const gStatus = String(g.status || "").toLowerCase().trim();
     const gUuid = String(g.client_uuid || "").trim().toLowerCase();
@@ -22649,9 +22981,11 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
     }
     if (gType === "new_order") {
-      if (gOrderId) grantByOrderId.set(gOrderId, g);
+      if (gOrderId)
+        grantByOrderId.set(gOrderId, g);
       if (gStatus === "revoked" || gStatus === "revoke_failed" || gStatus === "rejected" || gStatus === "cancelled" || gStatus === "deleted") {
-        if (gOrderId) nonApprovedOrderIds.add(gOrderId);
+        if (gOrderId)
+          nonApprovedOrderIds.add(gOrderId);
         if (gUuid) {
           nonApprovedOrderUuids.add(gUuid);
           blockedNonActiveUuids.add(gUuid);
@@ -22659,22 +22993,30 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
     }
   };
+  if (userUid && vpnAccountsByUidRes?.error) {
+    throw createCustomerQueryFailureError("vpn_accounts_by_uid_query", vpnAccountsByUidRes.error);
+  }
+  let vpnAccs = userUid && Array.isArray(vpnAccountsByUidRes?.data) ? vpnAccountsByUidRes.data : [];
+  const needVpnAccountsEmailFallback = vpnAccs.length === 0 && Boolean(userEmail);
   const customerOrderRowIds = allOrders.map((ord) => ord?.id ? String(ord.id).trim() : "").filter(Boolean);
-  if (customerOrderRowIds.length > 0 && adminDb) {
-    try {
-      const grantsRes = await runRequiredCustomerStage(
-        "vpn_entitlement_grants_by_order_query",
-        () => adminDb.from("vpn_entitlement_grants").select("*").in("order_id", customerOrderRowIds)
-      );
-      const grants = grantsRes?.data;
-      if (Array.isArray(grants)) {
-        grants.forEach(registerGrantRow);
-      }
-    } catch (grantErr) {
-      if (grantErr?.code === "CUSTOMER_REQUEST_DEADLINE_EXCEEDED") {
-        throw grantErr;
-      }
+  const [grantsByOrderOutcome, vpnAccountsByEmailRes] = await Promise.all([
+    customerOrderRowIds.length > 0 && adminDb ? runRequiredCustomerStage(
+      "vpn_entitlement_grants_by_order_query",
+      () => adminDb.from("vpn_entitlement_grants").select("*").in("order_id", customerOrderRowIds)
+    ).then((res) => ({ ok: true, res })).catch((grantErr) => ({ ok: false, error: grantErr })) : Promise.resolve({ ok: true, res: null }),
+    needVpnAccountsEmailFallback ? runRequiredCustomerStage("vpn_accounts_by_email_query", () => {
+      const q = db.from("vpn_accounts").select("*").eq("email", userEmail);
+      return typeof q?.order === "function" ? q.order("created_at", { ascending: false }) : q;
+    }).catch((e) => {
+      throw createCustomerQueryFailureError("vpn_accounts_by_email_query", e);
+    }) : Promise.resolve(null)
+  ]);
+  if (!grantsByOrderOutcome.ok) {
+    if (grantsByOrderOutcome.error?.code === "CUSTOMER_REQUEST_DEADLINE_EXCEEDED") {
+      throw grantsByOrderOutcome.error;
     }
+  } else if (Array.isArray(grantsByOrderOutcome.res?.data)) {
+    grantsByOrderOutcome.res.data.forEach(registerGrantRow);
   }
   const configs = [];
   const vpnAccountByUuid = /* @__PURE__ */ new Map();
@@ -22682,33 +23024,20 @@ var getMyConfigs = async (uid, email, _token, options) => {
   const vpnAccountsByUuidList = /* @__PURE__ */ new Map();
   const ownerMatchedVpnAccs = [];
   try {
-    let vpnAccs = [];
-    if (userUid) {
-      const byUidRes = await runRequiredCustomerStage(
-        "vpn_accounts_by_uid_query",
-        () => db.from("vpn_accounts").select("*").eq("user_id", userUid).order("created_at", { ascending: false })
-      );
-      if (byUidRes?.error) {
-        throw createCustomerQueryFailureError("vpn_accounts_by_uid_query", byUidRes.error);
+    if (needVpnAccountsEmailFallback) {
+      if (vpnAccountsByEmailRes?.error) {
+        throw createCustomerQueryFailureError("vpn_accounts_by_email_query", vpnAccountsByEmailRes.error);
       }
-      if (Array.isArray(byUidRes?.data)) vpnAccs = byUidRes.data;
-    }
-    if (vpnAccs.length === 0 && userEmail) {
-      const byEmailRes = await runRequiredCustomerStage(
-        "vpn_accounts_by_email_query",
-        () => db.from("vpn_accounts").select("*").eq("email", userEmail).order("created_at", { ascending: false })
-      );
-      if (byEmailRes?.error) {
-        throw createCustomerQueryFailureError("vpn_accounts_by_email_query", byEmailRes.error);
-      }
-      const byEmail = byEmailRes?.data;
+      const byEmail = vpnAccountsByEmailRes?.data;
       if (Array.isArray(byEmail)) {
         vpnAccs = byEmail.filter((acc) => {
           const docUserId = String(acc.user_id || "").trim();
           const accUuid = String(acc.uuid || "").trim().toLowerCase();
           if (userUid && docUserId && docUserId !== userUid) {
-            if (accUuid) conflictingOwnershipUuids.add(accUuid);
-            if (acc.order_id) conflictingOwnershipOrderIds.add(String(acc.order_id).trim());
+            if (accUuid)
+              conflictingOwnershipUuids.add(accUuid);
+            if (acc.order_id)
+              conflictingOwnershipOrderIds.add(String(acc.order_id).trim());
             return false;
           }
           return !userUid || !docUserId || docUserId === userUid;
@@ -22726,12 +23055,15 @@ var getMyConfigs = async (uid, email, _token, options) => {
         const orderId = String(acc.order_id || acc.id || "").trim();
         recordInboundForUuidAndOrder(normUuid, orderId, acc.inbound_id);
         if (userUid && docUserId && docUserId !== userUid) {
-          if (normUuid) conflictingOwnershipUuids.add(normUuid);
-          if (rawAccOrderId) conflictingOwnershipOrderIds.add(rawAccOrderId);
+          if (normUuid)
+            conflictingOwnershipUuids.add(normUuid);
+          if (rawAccOrderId)
+            conflictingOwnershipOrderIds.add(rawAccOrderId);
           return;
         }
         const matchesUser = userUid ? docUserId === userUid || !docUserId && userEmail && docEmail === userEmail : userEmail && docEmail === userEmail;
-        if (!matchesUser) return;
+        if (!matchesUser)
+          return;
         ownerMatchedVpnAccs.push(acc);
         const accStatus = String(acc.status || "active").toLowerCase().trim();
         const isAccDeleted = accStatus === "deleted" || Boolean(acc.deleted_from_panel_at);
@@ -22783,9 +23115,12 @@ var getMyConfigs = async (uid, email, _token, options) => {
     }
     const provStatus = String(ord.provisioning_status || "").toLowerCase().trim();
     if (rawStatus === "pending" || rawStatus === "rejected" || rawStatus === "cancelled" || rawStatus === "deleted" || rawStatus === "provisioning" || provStatus === "revoked" || provStatus === "revoke_failed" || provStatus === "rejected") {
-      if (ord.id) nonApprovedOrderIds.add(String(ord.id).trim());
-      if (ord.order_id) nonApprovedOrderIds.add(String(ord.order_id).trim());
-      if (cUuid) nonApprovedOrderUuids.add(cUuid);
+      if (ord.id)
+        nonApprovedOrderIds.add(String(ord.id).trim());
+      if (ord.order_id)
+        nonApprovedOrderIds.add(String(ord.order_id).trim());
+      if (cUuid)
+        nonApprovedOrderUuids.add(cUuid);
     }
   });
   ownerMatchedVpnAccs.forEach((acc) => {
@@ -22951,7 +23286,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
   }
   configs.forEach((c) => {
     const normUuid = String(c.uuid || "").trim().toLowerCase();
-    if (!normUuid) return;
+    if (!normUuid)
+      return;
     if (conflictingInboundUuids.has(normUuid)) {
       c._hasConflictingInboundId = true;
       c._persistedInboundId = null;
@@ -22997,52 +23333,69 @@ var getMyConfigs = async (uid, email, _token, options) => {
     const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || "").trim();
     const docEmail = String(ord.email || ord.customerEmail || ord.userEmail || "").toLowerCase().trim();
     const matchesUser = userUid ? docUid === userUid || !docUid && userEmail && docEmail === userEmail : userEmail && docEmail === userEmail;
-    if (!matchesUser) return;
+    if (!matchesUser)
+      return;
     const ordRowId = String(ord.id || "").trim();
     const ordPublicId = String(ord.order_id || "").trim();
     const primaryGrant = (ordRowId ? grantByOrderId.get(ordRowId) : void 0) || (ordPublicId ? grantByOrderId.get(ordPublicId) : void 0);
-    if (!isOrderRejectedOrRevoked(ord, primaryGrant?.status)) return;
+    if (!isOrderRejectedOrRevoked(ord, primaryGrant?.status))
+      return;
     const hadProvisionedVpn = Boolean(
       ord.client_uuid || ord.vless_url || ord.vpn_credentials?.configLink || ord.vpn_credentials?.password || primaryGrant?.client_uuid || ordRowId && vpnConfigOrderIds.has(ordRowId) || ordPublicId && vpnConfigOrderIds.has(ordPublicId) || ordRowId && (vpnAccountsByOrderId.get(ordRowId)?.length || 0) > 0 || ordPublicId && (vpnAccountsByOrderId.get(ordPublicId)?.length || 0) > 0
     );
-    if (!hadProvisionedVpn) return;
+    if (!hadProvisionedVpn)
+      return;
     const dedupeKey = ordRowId || ordPublicId;
-    if (!dedupeKey || seenRejectedCandidateKeys.has(dedupeKey)) return;
+    if (!dedupeKey || seenRejectedCandidateKeys.has(dedupeKey))
+      return;
     seenRejectedCandidateKeys.add(dedupeKey);
     const allowedOrderKeys = new Set([ordRowId, ordPublicId].filter(Boolean));
     const linkedNewOrderGrantsMap = /* @__PURE__ */ new Map();
     const addLinkedGrant = (g) => {
-      if (!g || typeof g !== "object") return;
+      if (!g || typeof g !== "object")
+        return;
       const gType = String(g.grant_type || "new_order").toLowerCase().trim();
-      if (gType !== "new_order") return;
+      if (gType !== "new_order")
+        return;
       const k = String(g.id || `${g.order_id || ""}:${g.client_uuid || ""}:${g.status || ""}`);
       linkedNewOrderGrantsMap.set(k, g);
     };
-    if (primaryGrant) addLinkedGrant(primaryGrant);
-    if (ordRowId) (grantsByOrderIdList.get(ordRowId) || []).forEach(addLinkedGrant);
-    if (ordPublicId) (grantsByOrderIdList.get(ordPublicId) || []).forEach(addLinkedGrant);
+    if (primaryGrant)
+      addLinkedGrant(primaryGrant);
+    if (ordRowId)
+      (grantsByOrderIdList.get(ordRowId) || []).forEach(addLinkedGrant);
+    if (ordPublicId)
+      (grantsByOrderIdList.get(ordPublicId) || []).forEach(addLinkedGrant);
     const linkedAccountsMap = /* @__PURE__ */ new Map();
     const addLinkedAccount = (a) => {
-      if (!a || typeof a !== "object") return;
+      if (!a || typeof a !== "object")
+        return;
       const k = String(a.id || `${a.order_id || ""}:${a.uuid || ""}`);
       linkedAccountsMap.set(k, a);
     };
-    if (ordRowId) (vpnAccountsByOrderId.get(ordRowId) || []).forEach(addLinkedAccount);
-    if (ordPublicId) (vpnAccountsByOrderId.get(ordPublicId) || []).forEach(addLinkedAccount);
+    if (ordRowId)
+      (vpnAccountsByOrderId.get(ordRowId) || []).forEach(addLinkedAccount);
+    if (ordPublicId)
+      (vpnAccountsByOrderId.get(ordPublicId) || []).forEach(addLinkedAccount);
     const linkedConfigsMap = /* @__PURE__ */ new Map();
     const addLinkedConfig = (c) => {
-      if (!c || typeof c !== "object") return;
+      if (!c || typeof c !== "object")
+        return;
       const k = String(c.id || `${c.order_id || ""}:${c.uuid || ""}`);
       linkedConfigsMap.set(k, c);
     };
-    if (ordRowId) (vpnConfigsByOrderId.get(ordRowId) || []).forEach(addLinkedConfig);
-    if (ordPublicId) (vpnConfigsByOrderId.get(ordPublicId) || []).forEach(addLinkedConfig);
+    if (ordRowId)
+      (vpnConfigsByOrderId.get(ordRowId) || []).forEach(addLinkedConfig);
+    if (ordPublicId)
+      (vpnConfigsByOrderId.get(ordPublicId) || []).forEach(addLinkedConfig);
     let hasMalformedIdentity = false;
     const candidateUuids = /* @__PURE__ */ new Set();
     const inspectRawUuid = (rawVal) => {
-      if (rawVal === void 0 || rawVal === null) return;
+      if (rawVal === void 0 || rawVal === null)
+        return;
       const trimmed = String(rawVal).trim();
-      if (!trimmed) return;
+      if (!trimmed)
+        return;
       const norm = trimmed.toLowerCase();
       if (!isWellFormedRejectedCandidateUuid(norm)) {
         hasMalformedIdentity = true;
@@ -23090,7 +23443,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
     const addOwnerUids = (vals) => {
       for (const v of vals) {
         const s = String(v || "").trim();
-        if (s) ownerUids.add(s);
+        if (s)
+          ownerUids.add(s);
       }
     };
     addOwnerUids([ord.customer_id, ord.customerUid, ord.customerId, ord.uid, ord.userId]);
@@ -23104,7 +23458,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
       const linkedEmails = /* @__PURE__ */ new Set();
       const addEmail = (v) => {
         const e = String(v || "").trim().toLowerCase();
-        if (e) linkedEmails.add(e);
+        if (e)
+          linkedEmails.add(e);
       };
       addEmail(docEmail);
       allLinkedAccounts.forEach((a) => addEmail(a.email));
@@ -23134,7 +23489,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
     if (resolvedUuid) {
       const sameUuidOrders = ordersByUuidMap.get(resolvedUuid) || [];
       for (const otherOrd of sameUuidOrders) {
-        if (otherOrd === ord) continue;
+        if (otherOrd === ord)
+          continue;
         const otherRowId = String(otherOrd.id || "").trim();
         const otherPubId = String(otherOrd.order_id || "").trim();
         if (otherRowId && allowedOrderKeys.has(otherRowId) || otherPubId && allowedOrderKeys.has(otherPubId)) {
@@ -23150,13 +23506,15 @@ var getMyConfigs = async (uid, email, _token, options) => {
     const panelIdentities = /* @__PURE__ */ new Set();
     const addPanelId = (v) => {
       const s = String(v || "").trim();
-      if (s) panelIdentities.add(s);
+      if (s)
+        panelIdentities.add(s);
     };
     addPanelId(ord.panel_identity);
     allLinkedGrants.forEach((g) => addPanelId(g.panel_identity));
     allLinkedAccounts.forEach((a) => addPanelId(a.panel_identity));
     allLinkedConfigs.forEach((c) => addPanelId(c.panel_identity));
-    if (resolvedUuid) addPanelId(recordedPanelByUuid.get(resolvedUuid));
+    if (resolvedUuid)
+      addPanelId(recordedPanelByUuid.get(resolvedUuid));
     const hasRecordPanelIdentityConflict = panelIdentities.size > 1;
     const recordPanelIdentity = !hasRecordPanelIdentityConflict && panelIdentities.size === 1 ? Array.from(panelIdentities)[0] : "";
     const inboundIds = /* @__PURE__ */ new Set();
@@ -23278,7 +23636,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
   });
   const inFlightMutationListener = (mutatedUuid, reason, _state) => {
     const normMutated = String(mutatedUuid || "").trim().toLowerCase();
-    if (!normMutated || !initialMutationStateByUuid.has(normMutated)) return;
+    if (!normMutated || !initialMutationStateByUuid.has(normMutated))
+      return;
     if (reason === "deleted") {
       inFlightObservedDeletedByUuid.add(normMutated);
       inFlightObservedResetByUuid.delete(normMutated);
@@ -23326,11 +23685,13 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
     }
     const resolveMissingInboundIds = (inboundList) => {
-      if (!Array.isArray(inboundList) || inboundList.length === 0) return;
+      if (!Array.isArray(inboundList) || inboundList.length === 0)
+        return;
       const inboundIdsByUuid = /* @__PURE__ */ new Map();
       for (const ib of inboundList) {
         const parsed = parseInboundSettingsClientsStrict(ib);
-        if (!parsed.ok) continue;
+        if (!parsed.ok)
+          continue;
         for (const cUuid of parsed.clientUuidSet) {
           const set = inboundIdsByUuid.get(cUuid) || /* @__PURE__ */ new Set();
           set.add(parsed.inboundId);
@@ -23338,7 +23699,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
         }
       }
       configs.forEach((config) => {
-        if (config._hasConflictingInboundId || config._hasConflictingOwnership) return;
+        if (config._hasConflictingInboundId || config._hasConflictingOwnership)
+          return;
         if (config.uuid && (config.inboundId === null || config.inboundId === void 0 || Number(config.inboundId) <= 0)) {
           const normUuid = String(config.uuid).trim().toLowerCase();
           const candidateInboundIds = inboundIdsByUuid.get(normUuid);
@@ -23494,10 +23856,12 @@ var getMyConfigs = async (uid, email, _token, options) => {
       duplicateLiveUuids.clear();
       for (const ib of liveInboundsMap.values()) {
         const parsed = parseInboundSettingsClientsStrict(ib);
-        if (!parsed.ok) continue;
+        if (!parsed.ok)
+          continue;
         for (const c of parsed.clients) {
           const cUuid = String(c?.id || "").trim().toLowerCase();
-          if (!cUuid) continue;
+          if (!cUuid)
+            continue;
           if (duplicateLiveUuids.has(cUuid)) {
             continue;
           }
@@ -23513,7 +23877,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
     rebuildLiveClientLookup();
     const verifyClientOwnershipAndInboundMatch = (params) => {
       const { inbound, client, config, requireSharedFallbackVerification } = params;
-      if (!inbound || !client || !config) return false;
+      if (!inbound || !client || !config)
+        return false;
       if (config._hasConflictingOwnership) {
         return false;
       }
@@ -23574,13 +23939,16 @@ var getMyConfigs = async (uid, email, _token, options) => {
     };
     const hasUnmatchedConfigForPanelWideCheck = configs.some((c) => {
       const normUuid = String(c.uuid || "").trim().toLowerCase();
-      if (!normUuid || c._hasConflictingOwnership) return false;
+      if (!normUuid || c._hasConflictingOwnership)
+        return false;
       if (confirmedDeletedUuids.has(normUuid) || blockedNonActiveUuids.has(normUuid) || nonApprovedOrderUuids.has(normUuid)) {
         return false;
       }
-      if (duplicateLiveUuids.has(normUuid)) return false;
+      if (duplicateLiveUuids.has(normUuid))
+        return false;
       const hit = liveClientByUuid.get(normUuid);
-      if (!hit) return true;
+      if (!hit)
+        return true;
       return !verifyClientOwnershipAndInboundMatch({
         inbound: hit.inbound,
         client: hit.client,
@@ -23592,7 +23960,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
       if (rc.hasValidDurableDeletionTombstone || rc.hasIdentityOrConflictFailure || !rc.resolvedUuid) {
         return false;
       }
-      if (duplicateLiveUuids.has(rc.resolvedUuid)) return false;
+      if (duplicateLiveUuids.has(rc.resolvedUuid))
+        return false;
       return !liveClientByUuid.has(rc.resolvedUuid);
     });
     const canRunPanelWideVerification = Boolean(options?.fetchUncachedLiveInboundsListFn) || Boolean(options?.getInboundsFn) || !options?.getCachedInboundsFn && !options?.getLiveInboundFn;
@@ -23698,10 +24067,12 @@ var getMyConfigs = async (uid, email, _token, options) => {
     const duplicateCachedUuids = /* @__PURE__ */ new Set();
     for (const ib of cachedFallbackInbounds) {
       const parsed = parseInboundSettingsClientsStrict(ib);
-      if (!parsed.ok) continue;
+      if (!parsed.ok)
+        continue;
       for (const c of parsed.clients) {
         const cUuid = String(c?.id || "").trim().toLowerCase();
-        if (!cUuid) continue;
+        if (!cUuid)
+          continue;
         if (duplicateCachedUuids.has(cUuid)) {
           continue;
         }
@@ -23716,9 +24087,12 @@ var getMyConfigs = async (uid, email, _token, options) => {
     const legacyReconciliationRecords = [];
     for (const config of configs) {
       const missingFields = [];
-      if (!config._persistedInboundId) missingFields.push("inbound_id");
-      if (!config._recordPanelIdentity && !config._recordServerId) missingFields.push("panel_identity");
-      if (!config._persistedHasUserId) missingFields.push("user_id");
+      if (!config._persistedInboundId)
+        missingFields.push("inbound_id");
+      if (!config._recordPanelIdentity && !config._recordServerId)
+        missingFields.push("panel_identity");
+      if (!config._persistedHasUserId)
+        missingFields.push("user_id");
       if (missingFields.length > 0 && config.uuid) {
         legacyReconciliationRecords.push({
           uuid: String(config.uuid).trim(),
@@ -23936,7 +24310,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
           stat = clientStats.find((s) => String(s.id || "").toLowerCase() === normUuid) || clientStats.find((s) => String(s.email || "").toLowerCase() === String(clientEmail).toLowerCase());
         }
         const extractTraffic = (obj, type) => {
-          if (!obj) return 0;
+          if (!obj)
+            return 0;
           const val = obj[type] || obj[`${type}load`] || 0;
           return typeof val === "number" ? val : parseFloat(val) || 0;
         };
@@ -24019,8 +24394,10 @@ var getMyConfigs = async (uid, email, _token, options) => {
         if (lastKnown) {
           up = lastKnown.up;
           down = lastKnown.down;
-          if (lastKnown.total > 0) total = lastKnown.total;
-          if (lastKnown.expiryTime > 0) expiryTime = lastKnown.expiryTime;
+          if (lastKnown.total > 0)
+            total = lastKnown.total;
+          if (lastKnown.expiryTime > 0)
+            expiryTime = lastKnown.expiryTime;
           lastOnline = lastKnown.lastOnline;
           trafficSource = "cached_scoped";
           trafficVerified = true;
@@ -24040,7 +24417,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
             requireSharedFallbackVerification: true
           }) ? rawCachedHit : void 0;
           const extractTraffic = (obj, type) => {
-            if (!obj) return 0;
+            if (!obj)
+              return 0;
             const val = obj[type] || obj[`${type}load`] || 0;
             return typeof val === "number" ? val : parseFloat(val) || 0;
           };
@@ -24135,12 +24513,15 @@ var getMyConfigs = async (uid, email, _token, options) => {
       if (accForReset) {
         if (accForReset.total_bytes !== void 0 && accForReset.total_bytes !== null && accForReset.total_bytes !== "") {
           const cls = classifyNumericQuotaBytes(accForReset.total_bytes, { allowZeroAsUnlimited: false });
-          if (cls === "finite" || cls === "invalid") hasFiniteQuotaConflict = true;
+          if (cls === "finite" || cls === "invalid")
+            hasFiniteQuotaConflict = true;
         }
         if (accForReset.data_limit !== void 0 && accForReset.data_limit !== null && String(accForReset.data_limit).trim() !== "") {
           const cls = classifyQuotaText(accForReset.data_limit);
-          if (cls === "finite" || cls === "invalid") hasFiniteQuotaConflict = true;
-          else if (cls === "unlimited") hasExplicitUnlimitedEvidence = true;
+          if (cls === "finite" || cls === "invalid")
+            hasFiniteQuotaConflict = true;
+          else if (cls === "unlimited")
+            hasExplicitUnlimitedEvidence = true;
         }
         if (accForReset.package_name && classifyQuotaText(accForReset.package_name) === "finite") {
           hasFiniteQuotaConflict = true;
@@ -24148,27 +24529,35 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
       if (cfgForReset) {
         for (const val of [cfgForReset.data_limit, cfgForReset.traffic_limit]) {
-          if (val === void 0 || val === null || String(val).trim() === "") continue;
+          if (val === void 0 || val === null || String(val).trim() === "")
+            continue;
           const cls = typeof val === "number" ? classifyNumericQuotaBytes(val, { allowZeroAsUnlimited: false }) : classifyQuotaText(val);
-          if (cls === "finite" || cls === "invalid") hasFiniteQuotaConflict = true;
-          else if (cls === "unlimited") hasExplicitUnlimitedEvidence = true;
+          if (cls === "finite" || cls === "invalid")
+            hasFiniteQuotaConflict = true;
+          else if (cls === "unlimited")
+            hasExplicitUnlimitedEvidence = true;
         }
       }
       for (const g of relatedGrantsSet) {
-        if (!g || typeof g !== "object") continue;
+        if (!g || typeof g !== "object")
+          continue;
         const gStatus = String(g.status || "active").toLowerCase().trim();
         if (gStatus === "revoked" || gStatus === "rejected" || gStatus === "cancelled" || gStatus === "deleted") {
           continue;
         }
-        if (g.granted_unlimited === false) hasFiniteQuotaConflict = true;
+        if (g.granted_unlimited === false)
+          hasFiniteQuotaConflict = true;
         if (g.granted_total_bytes !== void 0 && g.granted_total_bytes !== null && g.granted_total_bytes !== "" && Number(g.granted_total_bytes) > 0) {
           hasFiniteQuotaConflict = true;
         }
-        if (g.granted_unlimited === true) hasExplicitUnlimitedEvidence = true;
+        if (g.granted_unlimited === true)
+          hasExplicitUnlimitedEvidence = true;
       }
       for (const ord of relatedOrdersSet) {
-        if (!ord || typeof ord !== "object") continue;
-        if (isOrderRejectedOrRevoked(ord)) continue;
+        if (!ord || typeof ord !== "object")
+          continue;
+        if (isOrderRejectedOrRevoked(ord))
+          continue;
         const pm = parsePaymentMethodJsonSafe(ord.payment_method);
         if (ord.is_unlimited === false || pm.is_unlimited === false || pm.isUnlimited === false || pm.unlimited === false) {
           hasFiniteQuotaConflict = true;
@@ -24185,10 +24574,13 @@ var getMyConfigs = async (uid, email, _token, options) => {
           pm.trafficLimit,
           pm.quota
         ]) {
-          if (val === void 0 || val === null || String(val).trim() === "") continue;
+          if (val === void 0 || val === null || String(val).trim() === "")
+            continue;
           const cls = classifyQuotaText(val);
-          if (cls === "finite" || cls === "invalid") hasFiniteQuotaConflict = true;
-          else if (cls === "unlimited") hasExplicitUnlimitedEvidence = true;
+          if (cls === "finite" || cls === "invalid")
+            hasFiniteQuotaConflict = true;
+          else if (cls === "unlimited")
+            hasExplicitUnlimitedEvidence = true;
         }
       }
       const hasExplicitLiveUnlimitedTotal = Boolean(
@@ -24213,7 +24605,8 @@ var getMyConfigs = async (uid, email, _token, options) => {
       }
       if ((!expTimeMs || expTimeMs <= 0) && config.expiryDate) {
         const parsed = new Date(config.expiryDate).getTime();
-        if (!isNaN(parsed)) expTimeMs = parsed;
+        if (!isNaN(parsed))
+          expTimeMs = parsed;
       }
       const expectedInboundCleanlyFetched = Boolean(
         !config._hasConflictingOwnership && !duplicateLiveUuids.has(normUuid) && (Boolean(matchedInbound && foundClient) || !config._hasConflictingInboundId && (inboundId && cleanlyParsedLiveInboundIds.has(Number(inboundId)) || liveFullListFetched && liveFullListCleanlyParsed))
@@ -24263,12 +24656,16 @@ var getMyConfigs = async (uid, email, _token, options) => {
         try {
           const urlStr = config.configUrl.startsWith("vless://") ? config.configUrl.replace("vless://", "http://") : config.configUrl;
           const urlObj = new URL(urlStr);
-          if (urlObj.port) port = Number(urlObj.port);
-          if (urlObj.hostname) serverAddress = urlObj.hostname;
+          if (urlObj.port)
+            port = Number(urlObj.port);
+          if (urlObj.hostname)
+            serverAddress = urlObj.hostname;
           const typeParam = urlObj.searchParams.get("type");
-          if (typeParam) network = typeParam;
+          if (typeParam)
+            network = typeParam;
           const secParam = urlObj.searchParams.get("security");
-          if (secParam) security = secParam;
+          if (secParam)
+            security = secParam;
         } catch (e) {
         }
       }
@@ -24501,12 +24898,14 @@ var verifyVpnOwnership = async (userId, userEmail, configUuid, options) => {
   const normEmail = (userEmail || "").trim().toLowerCase();
   const db = options?.dbClient || supabaseAdmin || supabase;
   const allowXuiFallback = options?.allowXuiFallback !== false;
-  if (!normUuid) return { owned: false, source: null, record: null };
+  if (!normUuid)
+    return { owned: false, source: null, record: null };
   const matchesOwner = (recUid, recEmail) => {
     const cleanUid = (recUid || "").trim();
     const cleanEmail = (recEmail || "").trim().toLowerCase();
     if (normUid) {
-      if (cleanUid) return cleanUid === normUid;
+      if (cleanUid)
+        return cleanUid === normUid;
       return Boolean(normEmail && cleanEmail && cleanEmail === normEmail);
     }
     return Boolean(normEmail && cleanEmail && cleanEmail === normEmail);
@@ -24569,7 +24968,8 @@ var verifyVpnOwnership = async (userId, userEmail, configUuid, options) => {
       for (const ib of cached) {
         let settingsObj = {};
         try {
-          if (ib.settings) settingsObj = typeof ib.settings === "string" ? JSON.parse(ib.settings) : ib.settings;
+          if (ib.settings)
+            settingsObj = typeof ib.settings === "string" ? JSON.parse(ib.settings) : ib.settings;
         } catch (_e) {
         }
         const clients = settingsObj.clients || [];
@@ -24620,9 +25020,11 @@ var fetchAuthoritativeResetDbContext = async (db, normUuid, ownershipRecord) => 
   const vpnConfig = sortNewest(cfgRows)[0] || null;
   const ordersMap = /* @__PURE__ */ new Map();
   const addOrder = (ord) => {
-    if (!ord || typeof ord !== "object") return;
+    if (!ord || typeof ord !== "object")
+      return;
     const key = String(ord.id || ord.order_id || Math.random());
-    if (!ordersMap.has(key)) ordersMap.set(key, ord);
+    if (!ordersMap.has(key))
+      ordersMap.set(key, ord);
   };
   orderByUuidRows.forEach(addOrder);
   const linkedOrderIds = Array.from(
@@ -24640,9 +25042,11 @@ var fetchAuthoritativeResetDbContext = async (db, normUuid, ownershipRecord) => 
     extraOrdersByPubId.forEach(addOrder);
     const grantsMap = /* @__PURE__ */ new Map();
     const addGrant = (g) => {
-      if (!g || typeof g !== "object") return;
+      if (!g || typeof g !== "object")
+        return;
       const key = String(g.id || `${g.grant_type || "new_order"}:${g.order_id || ""}:${g.client_uuid || ""}:${g.created_at || ""}`);
-      if (!grantsMap.has(key)) grantsMap.set(key, g);
+      if (!grantsMap.has(key))
+        grantsMap.set(key, g);
     };
     grantByUuidRows.forEach(addGrant);
     extraGrantsByOrder.forEach(addGrant);
@@ -24697,7 +25101,8 @@ var fetchAuthoritativeResetDbContext = async (db, normUuid, ownershipRecord) => 
 var findClientInLiveInbounds = (inbounds, normUuid) => {
   for (const ib of inbounds) {
     const parsed = parseInboundSettingsClientsStrict(ib);
-    if (!parsed.ok) continue;
+    if (!parsed.ok)
+      continue;
     const client = parsed.clients.find(
       (c) => String(c?.id || "").trim().toLowerCase() === normUuid
     );
@@ -25144,7 +25549,8 @@ var resetVpnTraffic = async (userId, userEmail, configUuid, options) => {
     }
     const err = new Error(`Failed to reset traffic counter on 3X-UI server: ${xuiErr?.message || "Server error"}`);
     err.status = 502;
-    if (xuiErr?.xuiUncertain) err.xuiUncertain = true;
+    if (xuiErr?.xuiUncertain)
+      err.xuiUncertain = true;
     throw err;
   }
   if (!successLogRecordedUnderLock) {
@@ -25257,7 +25663,8 @@ var getClaimedTrials = async (req, res) => {
     const seenIds = /* @__PURE__ */ new Set();
     const allOrders = [...byUidRes.data || [], ...byEmailRes.data || []].filter((row) => {
       const key = String(row?.id || row?.order_id || "");
-      if (!key || seenIds.has(key)) return false;
+      if (!key || seenIds.has(key))
+        return false;
       seenIds.add(key);
       return true;
     });
@@ -25284,14 +25691,20 @@ var getClaimedTrials = async (req, res) => {
           const status = String(data.status || "").toLowerCase();
           const payStatus = String(data.payment_status || "").toLowerCase();
           const isPending = status === "pending" || payStatus === "pending trial approval" || payStatus === "pending verification" || payStatus === "pending";
-          if (pkgName) claimedPackages.push(pkgName);
-          if (tplId) claimedTemplates.push(tplId);
+          if (pkgName)
+            claimedPackages.push(pkgName);
+          if (tplId)
+            claimedTemplates.push(tplId);
           if (isPending) {
-            if (pkgName) pendingPackages.push(pkgName);
-            if (tplId) pendingTemplates.push(tplId);
+            if (pkgName)
+              pendingPackages.push(pkgName);
+            if (tplId)
+              pendingTemplates.push(tplId);
           } else if (status !== "rejected") {
-            if (pkgName) approvedPackages.push(pkgName);
-            if (tplId) approvedTemplates.push(tplId);
+            if (pkgName)
+              approvedPackages.push(pkgName);
+            if (tplId)
+              approvedTemplates.push(tplId);
           }
         }
       }
@@ -25312,9 +25725,12 @@ var getClaimedTrials = async (req, res) => {
 };
 var claimTrial = async (req, res) => {
   const reqPayload = req.body && typeof req.body === "object" ? { ...req.body } : {};
-  if ("turnstileToken" in reqPayload) reqPayload.turnstileToken = "[REDACTED]";
-  if ("captchaToken" in reqPayload) reqPayload.captchaToken = "[REDACTED]";
-  if ("cf-turnstile-response" in reqPayload) reqPayload["cf-turnstile-response"] = "[REDACTED]";
+  if ("turnstileToken" in reqPayload)
+    reqPayload.turnstileToken = "[REDACTED]";
+  if ("captchaToken" in reqPayload)
+    reqPayload.captchaToken = "[REDACTED]";
+  if ("cf-turnstile-response" in reqPayload)
+    reqPayload["cf-turnstile-response"] = "[REDACTED]";
   const file = "backend/src/api/controllers/vpnController.ts";
   let line = 102;
   console.log("[vpnController] Incoming claimTrial request payload:", JSON.stringify(reqPayload, null, 2));
@@ -26403,7 +26819,8 @@ var SUPPORTED_FLASH_MODELS = [
 ];
 function resolveSupportedModel(requestedModel) {
   const raw = String(requestedModel || process.env.GEMINI_MODEL || "gemini-3.8-flash").trim();
-  if (!raw) return "gemini-3.8-flash";
+  if (!raw)
+    return "gemini-3.8-flash";
   const lower = raw.toLowerCase();
   if (lower.includes("1.5") || lower.includes("2.0") || lower === "gemini-pro" || lower === "gemini-flash") {
     return "gemini-3.8-flash";
@@ -26552,7 +26969,8 @@ var SINGLISH_VOCAB_REGEX = new RegExp(
 );
 function detectMessageLanguage(text) {
   const cleaned = String(text || "").trim();
-  if (!cleaned) return "en";
+  if (!cleaned)
+    return "en";
   const sinhalaChars = (cleaned.match(/[\u0D80-\u0DFF]/g) || []).length;
   const latinChars = (cleaned.match(/[a-zA-Z]/g) || []).length;
   if (sinhalaChars > 0) {
@@ -26561,7 +26979,8 @@ function detectMessageLanguage(text) {
     }
   }
   const words = cleaned.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
-  if (words.length === 0) return "en";
+  if (words.length === 0)
+    return "en";
   const strictSinglishRegex = /\b(kohomada|kohmada|khmda|monawada|mokakda|mkkda|mokada|kiyakda|keeyada|keeyakda|kiyada|keeyak|gaana|ganan|puluwanda|plwnda|puluwan|barida|nadda|nedda|machan|mchn|aiye|mage|mata|oyalage|oyage|eka|eke|ekak|ekata|eken|hadaganne|hadanne|daganne|daaganne|danne|ganne|ganna|weda|karanne|karanna|karaganne|pennanne|balaganne|balanne|awulak|aulak|prashnayak|udaw|hondama|hodama|wisthara|visthara|kiyanna|wenne|wela|thama|thaama|maseta|sinhalen|ayubowan|gewwe|gewwa|daala)\b/gi;
   const singlishMatches = cleaned.match(strictSinglishRegex) || [];
   if (singlishMatches.length >= 1) {
@@ -26714,8 +27133,10 @@ async function getVerifiedWebsiteContext() {
     }
     if (Array.isArray(discountsRes.data) && discountsRes.data.length > 0) {
       const validDiscounts = discountsRes.data.filter((d) => {
-        if (!d.is_active) return false;
-        if (d.end_date && new Date(d.end_date).getTime() < now) return false;
+        if (!d.is_active)
+          return false;
+        if (d.end_date && new Date(d.end_date).getTime() < now)
+          return false;
         return true;
       });
       if (validDiscounts.length > 0) {
@@ -26726,9 +27147,12 @@ async function getVerifiedWebsiteContext() {
     }
     if (Array.isArray(offersRes.data) && offersRes.data.length > 0) {
       const validOffers = offersRes.data.filter((o) => {
-        if (o.is_enabled === false || o.is_active === false || o.is_visible === false) return false;
-        if (o.start_date && new Date(o.start_date).getTime() > now) return false;
-        if (o.end_date && new Date(o.end_date).getTime() < now) return false;
+        if (o.is_enabled === false || o.is_active === false || o.is_visible === false)
+          return false;
+        if (o.start_date && new Date(o.start_date).getTime() > now)
+          return false;
+        if (o.end_date && new Date(o.end_date).getTime() < now)
+          return false;
         return true;
       });
       if (validOffers.length > 0) {
@@ -26860,7 +27284,8 @@ async function getVerifiedCustomerContext(authToken) {
       ...(ordersByEmailRes.data || []).filter((o) => !o.customer_id || o.customer_id === uid)
     ].filter((o) => {
       const key = String(o.id || o.order_id || "");
-      if (!key || seenOrderIds.has(key)) return false;
+      if (!key || seenOrderIds.has(key))
+        return false;
       seenOrderIds.add(key);
       return true;
     }).sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()).slice(0, 5);
@@ -26870,7 +27295,8 @@ async function getVerifiedCustomerContext(authToken) {
       ...(vpnByEmailRes.data || []).filter((v) => !v.user_id || v.user_id === uid)
     ].filter((v) => {
       const key = String(v.id || v.order_id || v.remark || "");
-      if (!key || seenVpnIds.has(key)) return false;
+      if (!key || seenVpnIds.has(key))
+        return false;
       seenVpnIds.add(key);
       return true;
     }).sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()).slice(0, 5);
@@ -27323,13 +27749,15 @@ var CUSTOMER_LIVE_INBOUND_BUDGET_MS = 4e3;
 var RECENT_PROVISION_GRACE_MS = 60 * 1e3;
 function redactOwnerUid(rawUid) {
   const norm = String(rawUid || "").trim().toLowerCase();
-  if (!norm) return "missing";
+  if (!norm)
+    return "missing";
   const digest = crypto7.createHash("sha256").update(norm).digest("hex").slice(0, 12);
   return `owner:${digest}`;
 }
 function sanitizeInboundRemark(rawRemark) {
   const cleaned = String(rawRemark ?? "").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
-  if (!cleaned) return "";
+  if (!cleaned)
+    return "";
   return cleaned.slice(0, 64);
 }
 function sanitizeCsvCell(value) {
@@ -27346,7 +27774,8 @@ function sanitizeCsvCell(value) {
   return `"${escaped}"`;
 }
 function isConfirmedMissingColumnError(err) {
-  if (!err) return { missing: false, columnName: null };
+  if (!err)
+    return { missing: false, columnName: null };
   const code = String(err?.code || "").toUpperCase();
   const msg = String(err?.message || "");
   const details = String(err?.details || "");
@@ -27368,14 +27797,17 @@ function isConfirmedMissingColumnError(err) {
   return { missing: false, columnName: null };
 }
 function isMissingTableError(err) {
-  if (!err) return false;
+  if (!err)
+    return false;
   const code = String(err?.code || "").toUpperCase();
   const msg = String(err?.message || "").toLowerCase();
   return code === "42P01" || code === "PGRST205" || msg.includes("relation") && msg.includes("does not exist") || msg.includes("could not find the table") && msg.includes("schema cache");
 }
 function sleepWithAbort(ms, signal) {
-  if (ms <= 0) return Promise.resolve(!signal?.aborted);
-  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0)
+    return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted)
+    return Promise.resolve(false);
   return new Promise((resolve) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -27390,13 +27822,15 @@ function sleepWithAbort(ms, signal) {
 }
 async function runBoundedConcurrency(items, maxConcurrency, worker) {
   const results = new Array(items.length);
-  if (items.length === 0) return results;
+  if (items.length === 0)
+    return results;
   const limit = Math.max(1, Math.min(Math.floor(maxConcurrency), items.length));
   let nextIndex = 0;
   const workers = Array.from({ length: limit }, async () => {
     while (true) {
       const current = nextIndex;
-      if (current >= items.length) break;
+      if (current >= items.length)
+        break;
       nextIndex += 1;
       results[current] = await worker(items[current], current);
     }
@@ -27564,7 +27998,8 @@ async function fetchDiagnosticTablePaginated(params) {
           };
         }
         if (!supportsGtCursor) {
-          for (const r of pageRows) allRows.push(r);
+          for (const r of pageRows)
+            allRows.push(r);
           return {
             ok: true,
             rows: allRows,
@@ -27589,7 +28024,8 @@ async function fetchDiagnosticTablePaginated(params) {
             };
           }
           const pkKey = String(rawPk);
-          if (seenIds.has(pkKey)) continue;
+          if (seenIds.has(pkKey))
+            continue;
           seenIds.add(pkKey);
           allRows.push(r);
           nextCursorCandidate = rawPk;
@@ -27660,7 +28096,8 @@ function parseDiagnosticSnapshot(inbounds) {
     const uniqueInThisInbound = /* @__PURE__ */ new Set();
     for (const c of parsed.clients) {
       const normUuid = String(c?.id || "").trim().toLowerCase();
-      if (!normUuid) continue;
+      if (!normUuid)
+        continue;
       totalLiveOccurrences += 1;
       uniqueInThisInbound.add(normUuid);
       const occ = {
@@ -27703,66 +28140,93 @@ function parseDiagnosticSnapshot(inbounds) {
   };
 }
 function normalizeVpnLifecycleStatus(rawStatus, deletedFromPanelAt) {
-  if (deletedFromPanelAt) return "deleted";
+  if (deletedFromPanelAt)
+    return "deleted";
   const st = String(rawStatus || "").trim().toLowerCase();
-  if (!st) return "unknown";
-  if (st === "canceled") return "cancelled";
-  if (st === "cancelled" || st === "rejected" || st === "revoked") return "revoked";
-  if (st === "active" || st === "enabled") return "active";
-  if (st === "disabled" || st === "inactive" || st === "suspended") return "disabled";
-  if (st === "expired") return "expired";
-  if (st === "deleted") return "deleted";
+  if (!st)
+    return "unknown";
+  if (st === "canceled")
+    return "cancelled";
+  if (st === "cancelled" || st === "rejected" || st === "revoked")
+    return "revoked";
+  if (st === "active" || st === "enabled")
+    return "active";
+  if (st === "disabled" || st === "inactive" || st === "suspended")
+    return "disabled";
+  if (st === "expired")
+    return "expired";
+  if (st === "deleted")
+    return "deleted";
   return st;
 }
 function detectTrialOrder(ord) {
-  if (!ord || typeof ord !== "object") return false;
-  if (ord.is_trial === true) return true;
+  if (!ord || typeof ord !== "object")
+    return false;
+  if (ord.is_trial === true)
+    return true;
   const orderId = String(ord.order_id || ord.id || "").trim().toUpperCase();
-  if (orderId.startsWith("TRIAL-")) return true;
+  if (orderId.startsWith("TRIAL-"))
+    return true;
   const pkg = String(ord.package_name || "").toLowerCase();
-  if (/\bfree\s*trial\b/.test(pkg) || pkg.includes("trial")) return true;
+  if (/\bfree\s*trial\b/.test(pkg) || pkg.includes("trial"))
+    return true;
   const pmRaw = ord.payment_method;
   if (typeof pmRaw === "string") {
     const pmLower = pmRaw.toLowerCase();
-    if (pmLower.includes("trial")) return true;
+    if (pmLower.includes("trial"))
+      return true;
     if (pmRaw.trim().startsWith("{")) {
       try {
         const parsed = JSON.parse(pmRaw);
-        if (parsed?.is_trial === true || parsed?.isTrial === true) return true;
-        if (String(parsed?.paymentMethod || "").toLowerCase().includes("trial")) return true;
+        if (parsed?.is_trial === true || parsed?.isTrial === true)
+          return true;
+        if (String(parsed?.paymentMethod || "").toLowerCase().includes("trial"))
+          return true;
       } catch {
       }
     }
   } else if (pmRaw && typeof pmRaw === "object") {
-    if (pmRaw.is_trial === true || pmRaw.isTrial === true) return true;
-    if (String(pmRaw.paymentMethod || "").toLowerCase().includes("trial")) return true;
+    if (pmRaw.is_trial === true || pmRaw.isTrial === true)
+      return true;
+    if (String(pmRaw.paymentMethod || "").toLowerCase().includes("trial"))
+      return true;
   }
   return false;
 }
 function parseTimestampMs(raw) {
-  if (raw === null || raw === void 0 || raw === "") return null;
+  if (raw === null || raw === void 0 || raw === "")
+    return null;
   if (typeof raw === "number" && Number.isFinite(raw)) {
-    if (raw <= 0) return null;
+    if (raw <= 0)
+      return null;
     return raw < 1e12 ? raw * 1e3 : raw;
   }
   const parsed = Date.parse(String(raw));
   return Number.isNaN(parsed) ? null : parsed;
 }
 function pickLatestIso(a, b) {
-  if (!b) return a;
+  if (!b)
+    return a;
   const bStr = String(b);
   const bMs = Date.parse(bStr);
-  if (Number.isNaN(bMs)) return a;
-  if (!a) return bStr;
+  if (Number.isNaN(bMs))
+    return a;
+  if (!a)
+    return bStr;
   const aMs = Date.parse(a);
-  if (Number.isNaN(aMs)) return bStr;
+  if (Number.isNaN(aMs))
+    return bStr;
   return bMs > aMs ? bStr : a;
 }
 function mapPanelErrorToAbortReason(stage, errorCode) {
-  if (errorCode === "diagnostic_deadline_exceeded") return "diagnostic_deadline_exceeded";
-  if (errorCode === "diagnostic_aborted") return "diagnostic_aborted";
-  if (errorCode === "panel_config_unavailable") return "panel_config_unavailable";
-  if (errorCode === "panel_auth_failed") return "panel_auth_failed";
+  if (errorCode === "diagnostic_deadline_exceeded")
+    return "diagnostic_deadline_exceeded";
+  if (errorCode === "diagnostic_aborted")
+    return "diagnostic_aborted";
+  if (errorCode === "panel_config_unavailable")
+    return "panel_config_unavailable";
+  if (errorCode === "panel_auth_failed")
+    return "panel_auth_failed";
   if (errorCode === "panel_empty_inbounds") {
     return stage === "snapshot1" ? "panel_snapshot1_empty" : "panel_snapshot2_empty";
   }
@@ -27774,9 +28238,11 @@ function mapPanelErrorToAbortReason(stage, errorCode) {
 function setsEqualNumbers(a, b) {
   const setA = Array.from(new Set(a)).sort((x, y) => x - y);
   const setB = Array.from(new Set(b)).sort((x, y) => x - y);
-  if (setA.length !== setB.length) return false;
+  if (setA.length !== setB.length)
+    return false;
   for (let i = 0; i < setA.length; i++) {
-    if (setA[i] !== setB[i]) return false;
+    if (setA[i] !== setB[i])
+      return false;
   }
   return true;
 }
@@ -27826,7 +28292,8 @@ async function runReadOnlySyncDiagnostics(options) {
     }
   }
   const getRemainingWorkBudgetMs = (minRequiredMs = 80) => {
-    if (controller.signal.aborted) return null;
+    if (controller.signal.aborted)
+      return null;
     const remaining = deadlineMs - Date.now() - serializationReserveMs;
     if (remaining < minRequiredMs) {
       deadlineExceeded = true;
@@ -28144,24 +28611,32 @@ async function runReadOnlySyncDiagnostics(options) {
         optionalTablesMissing.push(tableName);
       }
       if (!val.ok) {
-        if (val.deadlineExceeded) return { ok: false, rows: [], abortReason: "diagnostic_deadline_exceeded" };
-        if (val.aborted) return { ok: false, rows: [], abortReason: "diagnostic_aborted" };
+        if (val.deadlineExceeded)
+          return { ok: false, rows: [], abortReason: "diagnostic_deadline_exceeded" };
+        if (val.aborted)
+          return { ok: false, rows: [], abortReason: "diagnostic_aborted" };
         return { ok: false, rows: [], abortReason: failReason };
       }
       return { ok: true, rows: val.rows, abortReason: null };
     };
     const accCheck = checkTable(accSettled, "vpn_accounts", "db_vpn_accounts_query_failed");
-    if (!accCheck.ok) return buildAbortedReport(accCheck.abortReason || "db_vpn_accounts_query_failed");
+    if (!accCheck.ok)
+      return buildAbortedReport(accCheck.abortReason || "db_vpn_accounts_query_failed");
     const cfgCheck = checkTable(cfgSettled, "vpn_configs", "db_vpn_configs_query_failed");
-    if (!cfgCheck.ok) return buildAbortedReport(cfgCheck.abortReason || "db_vpn_configs_query_failed");
+    if (!cfgCheck.ok)
+      return buildAbortedReport(cfgCheck.abortReason || "db_vpn_configs_query_failed");
     const grantsCheck = checkTable(grantsSettled, "vpn_entitlement_grants", "db_grants_query_failed");
-    if (!grantsCheck.ok) return buildAbortedReport(grantsCheck.abortReason || "db_grants_query_failed");
+    if (!grantsCheck.ok)
+      return buildAbortedReport(grantsCheck.abortReason || "db_grants_query_failed");
     const ordersCheck = checkTable(ordersSettled, "orders", "db_orders_query_failed");
-    if (!ordersCheck.ok) return buildAbortedReport(ordersCheck.abortReason || "db_orders_query_failed");
+    if (!ordersCheck.ok)
+      return buildAbortedReport(ordersCheck.abortReason || "db_orders_query_failed");
     const locksCheck = checkTable(locksSettled, "provisioning_operations", "db_locks_query_failed");
-    if (!locksCheck.ok) return buildAbortedReport(locksCheck.abortReason || "db_locks_query_failed");
+    if (!locksCheck.ok)
+      return buildAbortedReport(locksCheck.abortReason || "db_locks_query_failed");
     const serversCheck = checkTable(serversSettled, "xui_servers", "db_xui_servers_query_failed");
-    if (!serversCheck.ok) return buildAbortedReport(serversCheck.abortReason || "db_xui_servers_query_failed");
+    if (!serversCheck.ok)
+      return buildAbortedReport(serversCheck.abortReason || "db_xui_servers_query_failed");
     const accounts = accCheck.rows;
     const configs = cfgCheck.rows;
     const grants = grantsCheck.rows;
@@ -28222,7 +28697,8 @@ async function runReadOnlySyncDiagnostics(options) {
     const groups = /* @__PURE__ */ new Map();
     const ensureGroup = (rawUuid) => {
       const norm = String(rawUuid || "").trim().toLowerCase();
-      if (!norm) return null;
+      if (!norm)
+        return null;
       let g = groups.get(norm);
       if (!g) {
         g = {
@@ -28254,8 +28730,10 @@ async function runReadOnlySyncDiagnostics(options) {
     };
     const ordersById = /* @__PURE__ */ new Map();
     for (const ord of orders) {
-      if (ord?.id) ordersById.set(String(ord.id).trim(), ord);
-      if (ord?.order_id) ordersById.set(String(ord.order_id).trim(), ord);
+      if (ord?.id)
+        ordersById.set(String(ord.id).trim(), ord);
+      if (ord?.order_id)
+        ordersById.set(String(ord.order_id).trim(), ord);
       const ordUuid = String(ord?.client_uuid || "").trim().toLowerCase();
       if (ordUuid) {
         const g = ensureGroup(ordUuid);
@@ -28268,23 +28746,27 @@ async function runReadOnlySyncDiagnostics(options) {
     }
     for (const gr of grants) {
       const g = ensureGroup(gr?.client_uuid);
-      if (!g) continue;
+      if (!g)
+        continue;
       g.grants.push(gr);
       const gib = Number(gr?.inbound_id);
       if (Number.isInteger(gib) && gib > 0) {
         g.distinctInboundIds.add(gib);
-        if (g.primaryInboundId === null) g.primaryInboundId = gib;
+        if (g.primaryInboundId === null)
+          g.primaryInboundId = gib;
       }
     }
     for (const acc of accounts) {
       const g = ensureGroup(acc?.uuid);
-      if (!g) continue;
+      if (!g)
+        continue;
       g.accounts.push(acc);
       g.hasVpnTableRows = true;
       const accOwner = String(acc?.user_id || "").trim();
       if (accOwner) {
         g.distinctOwners.add(accOwner.toLowerCase());
-        if (!g.primaryOwnerUid) g.primaryOwnerUid = accOwner;
+        if (!g.primaryOwnerUid)
+          g.primaryOwnerUid = accOwner;
       } else {
         g.hasMissingOwnership = true;
       }
@@ -28292,14 +28774,16 @@ async function runReadOnlySyncDiagnostics(options) {
         const pid = String(acc.panel_identity).trim();
         if (pid) {
           g.distinctPanelIdentities.add(pid);
-          if (!g.primaryPanelIdentity) g.primaryPanelIdentity = pid;
+          if (!g.primaryPanelIdentity)
+            g.primaryPanelIdentity = pid;
         }
       }
       if (acc?.server_id) {
         const sid = String(acc.server_id).trim();
         if (sid) {
           g.distinctServerIds.add(sid);
-          if (!g.primaryServerId) g.primaryServerId = sid;
+          if (!g.primaryServerId)
+            g.primaryServerId = sid;
         }
       }
       g.latestVpnCreatedAt = pickLatestIso(g.latestVpnCreatedAt, acc?.created_at);
@@ -28319,7 +28803,8 @@ async function runReadOnlySyncDiagnostics(options) {
     }
     for (const cfg of configs) {
       const g = ensureGroup(cfg?.uuid);
-      if (!g) continue;
+      if (!g)
+        continue;
       g.configs.push(cfg);
       g.hasVpnTableRows = true;
       const ibId = Number(cfg?.inbound_id);
@@ -28330,7 +28815,8 @@ async function runReadOnlySyncDiagnostics(options) {
       const cfgCustUid = String(cfg?.customer_uid || "").trim();
       if (cfgCustUid) {
         g.distinctOwners.add(cfgCustUid.toLowerCase());
-        if (!g.primaryOwnerUid) g.primaryOwnerUid = cfgCustUid;
+        if (!g.primaryOwnerUid)
+          g.primaryOwnerUid = cfgCustUid;
       } else {
         g.hasMissingOwnership = true;
       }
@@ -28338,14 +28824,16 @@ async function runReadOnlySyncDiagnostics(options) {
         const pid = String(cfg.panel_identity).trim();
         if (pid) {
           g.distinctPanelIdentities.add(pid);
-          if (!g.primaryPanelIdentity) g.primaryPanelIdentity = pid;
+          if (!g.primaryPanelIdentity)
+            g.primaryPanelIdentity = pid;
         }
       }
       if (cfg?.server_id) {
         const sid = String(cfg.server_id).trim();
         if (sid) {
           g.distinctServerIds.add(sid);
-          if (!g.primaryServerId) g.primaryServerId = sid;
+          if (!g.primaryServerId)
+            g.primaryServerId = sid;
         }
       }
       g.latestVpnCreatedAt = pickLatestIso(g.latestVpnCreatedAt, cfg?.created_at);
@@ -28376,7 +28864,8 @@ async function runReadOnlySyncDiagnostics(options) {
     const lockByKey = /* @__PURE__ */ new Map();
     for (const lk of activeLocks) {
       const key = String(lk?.operation_key || "").trim().toLowerCase();
-      if (key) lockByKey.set(key, lk);
+      if (key)
+        lockByKey.set(key, lk);
     }
     let totalTrackedNonDeleted = 0;
     let rawAbsentFromSnap1 = 0;
@@ -28674,10 +29163,14 @@ async function runReadOnlySyncDiagnostics(options) {
         }
       }
       const dbTablesPresent = [];
-      if (g.accounts.length > 0) dbTablesPresent.push("vpn_accounts");
-      if (g.configs.length > 0) dbTablesPresent.push("vpn_configs");
-      if (g.grants.length > 0) dbTablesPresent.push("vpn_entitlement_grants");
-      if (g.orders.length > 0) dbTablesPresent.push("orders");
+      if (g.accounts.length > 0)
+        dbTablesPresent.push("vpn_accounts");
+      if (g.configs.length > 0)
+        dbTablesPresent.push("vpn_configs");
+      if (g.grants.length > 0)
+        dbTablesPresent.push("vpn_entitlement_grants");
+      if (g.orders.length > 0)
+        dbTablesPresent.push("orders");
       const ownerRef = g.distinctOwners.size === 1 ? redactOwnerUid(g.primaryOwnerUid) : g.distinctOwners.size > 1 ? "conflicting_multiple_owners" : "missing";
       const preCb = preCircuitBreakerEvaluations.get(uuid);
       const allBlockingReasons = [];
@@ -28689,8 +29182,10 @@ async function runReadOnlySyncDiagnostics(options) {
       } else if (!g.anyNonDeletedInVpnTables || g.allDeletedInVpnTables) {
         if (presentInSnap1 || presentInSnap2) {
           classification = hasDuplicateLiveUuid ? "live_duplicate_uuid_ambiguous" : "untracked_live_panel_client";
-          if (hasDuplicateLiveUuid) summaryCounts.liveDuplicateUuidAmbiguous += 1;
-          else summaryCounts.untrackedLivePanelClients += 1;
+          if (hasDuplicateLiveUuid)
+            summaryCounts.liveDuplicateUuidAmbiguous += 1;
+          else
+            summaryCounts.untrackedLivePanelClients += 1;
           allBlockingReasons.push("already_marked_deleted_in_db_but_present_live");
         } else {
           classification = "already_marked_deleted_in_db";
@@ -28734,7 +29229,8 @@ async function runReadOnlySyncDiagnostics(options) {
         }
         if (preCb) {
           for (const r of preCb.preCbBlockReasons) {
-            if (!allBlockingReasons.includes(r)) allBlockingReasons.push(r);
+            if (!allBlockingReasons.includes(r))
+              allBlockingReasons.push(r);
           }
         }
         if (referencesRemovedHistoricalInbound) {
@@ -28759,21 +29255,36 @@ async function runReadOnlySyncDiagnostics(options) {
         }
       }
       if (g.hasVpnTableRows && g.anyNonDeletedInVpnTables) {
-        if (isHistoricalTrial) summaryCounts.flags.historicalTrials += 1;
-        if (isExpiredAccount) summaryCounts.flags.expiredAccounts += 1;
-        if (isRejectedOrRevoked) summaryCounts.flags.rejectedOrRevokedAccounts += 1;
-        if (hasConflictingDbStatuses) summaryCounts.flags.conflictingDbStatuses += 1;
-        if (liveVsDbEnableMismatch) summaryCounts.flags.liveVsDbEnableMismatch += 1;
-        if (g.hasConflictingOwnership) summaryCounts.flags.conflictingOwnership += 1;
-        if (g.hasMissingOwnership) summaryCounts.flags.missingOwnership += 1;
-        if (hasConflictingInboundIds) summaryCounts.flags.conflictingInboundIds += 1;
-        if (hasConflictingPanelIdentities) summaryCounts.flags.conflictingPanelIdentities += 1;
-        if (missingPanelIdentity) summaryCounts.flags.missingPanelIdentity += 1;
-        if (panelProvenanceUnverifiedLegacy) summaryCounts.flags.panelProvenanceUnverifiedLegacy += 1;
-        if (missingInboundId) summaryCounts.flags.missingInboundId += 1;
-        if (referencesRemovedHistoricalInbound) summaryCounts.flags.referencesRemovedHistoricalInbound += 1;
-        if (lockStatus === "uncertain_client_lock") summaryCounts.flags.uncertainClientLocks += 1;
-        if (lockStatus === "uncertain_inbound_lock") summaryCounts.flags.uncertainInboundLocks += 1;
+        if (isHistoricalTrial)
+          summaryCounts.flags.historicalTrials += 1;
+        if (isExpiredAccount)
+          summaryCounts.flags.expiredAccounts += 1;
+        if (isRejectedOrRevoked)
+          summaryCounts.flags.rejectedOrRevokedAccounts += 1;
+        if (hasConflictingDbStatuses)
+          summaryCounts.flags.conflictingDbStatuses += 1;
+        if (liveVsDbEnableMismatch)
+          summaryCounts.flags.liveVsDbEnableMismatch += 1;
+        if (g.hasConflictingOwnership)
+          summaryCounts.flags.conflictingOwnership += 1;
+        if (g.hasMissingOwnership)
+          summaryCounts.flags.missingOwnership += 1;
+        if (hasConflictingInboundIds)
+          summaryCounts.flags.conflictingInboundIds += 1;
+        if (hasConflictingPanelIdentities)
+          summaryCounts.flags.conflictingPanelIdentities += 1;
+        if (missingPanelIdentity)
+          summaryCounts.flags.missingPanelIdentity += 1;
+        if (panelProvenanceUnverifiedLegacy)
+          summaryCounts.flags.panelProvenanceUnverifiedLegacy += 1;
+        if (missingInboundId)
+          summaryCounts.flags.missingInboundId += 1;
+        if (referencesRemovedHistoricalInbound)
+          summaryCounts.flags.referencesRemovedHistoricalInbound += 1;
+        if (lockStatus === "uncertain_client_lock")
+          summaryCounts.flags.uncertainClientLocks += 1;
+        if (lockStatus === "uncertain_inbound_lock")
+          summaryCounts.flags.uncertainInboundLocks += 1;
         if (lockStatus === "in_progress_client_lock" || lockStatus === "in_progress_inbound_lock") {
           summaryCounts.flags.activeInProgressLocks += 1;
         }
@@ -29445,9 +29956,11 @@ var getClientStatus = async (email, targetUuid, uid, token, options) => {
     };
   }
   const myConfigs = rawConfigs.filter((c) => {
-    if (!c || c.isRejected === true || !c.uuid || !c.configUrl) return false;
+    if (!c || c.isRejected === true || !c.uuid || !c.configUrl)
+      return false;
     const normUuid = String(c.uuid || "").trim().toLowerCase();
-    if (deletedUuidSet.has(normUuid)) return false;
+    if (deletedUuidSet.has(normUuid))
+      return false;
     const st = String(c.status || "").toLowerCase().trim();
     const paySt = String(c.paymentStatus || "").toLowerCase().trim();
     const provSt = String(c.provisioningStatus || "").toLowerCase().trim();
@@ -29466,7 +29979,8 @@ var getClientStatus = async (email, targetUuid, uid, token, options) => {
       }
       if (c.expiryDate) {
         const expMs = new Date(c.expiryDate).getTime();
-        if (!isNaN(expMs) && expMs > 0 && expMs <= now) return false;
+        if (!isNaN(expMs) && expMs > 0 && expMs <= now)
+          return false;
       }
       return true;
     });
@@ -29645,7 +30159,8 @@ var UUID_REGEX2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 var createHttpError = (message, statusCode, code) => {
   const err = new Error(message);
   err.statusCode = statusCode;
-  if (code) err.code = code;
+  if (code)
+    err.code = code;
   return err;
 };
 var MAX_TRACKED_SELECTION_SESSIONS = 2e3;
@@ -29660,7 +30175,8 @@ var pruneSelectionSessionMap = (nowMs) => {
   }
   while (selectionSessionSeqMap.size > MAX_TRACKED_SELECTION_SESSIONS) {
     const oldestKey = selectionSessionSeqMap.keys().next().value;
-    if (!oldestKey) break;
+    if (!oldestKey)
+      break;
     selectionSessionSeqMap.delete(oldestKey);
   }
 };
@@ -29685,7 +30201,8 @@ var withUserProfileLock = async (uid, fn) => {
   }
 };
 var isConfirmedMissingColumnError2 = (error, columnName) => {
-  if (!error) return false;
+  if (!error)
+    return false;
   const code = String(error.code || "").trim().toUpperCase();
   const message = String(error.message || "");
   const details = String(error.details || "");
@@ -29708,13 +30225,15 @@ var isConfirmedMissingColumnError2 = (error, columnName) => {
   return true;
 };
 var isOptionalTableMissingError = (error) => {
-  if (!error) return false;
+  if (!error)
+    return false;
   const code = String(error.code || "").trim().toUpperCase();
   const combined = `${error.message || ""} ${error.details || ""}`.toLowerCase();
   return code === "42P01" || code === "PGRST205" || /relation\s+["'`]?[a-z0-9_.]+["'`]?\s+does not exist/i.test(combined) || /could not find the table/i.test(combined);
 };
 var isPermissionDeniedError = (error) => {
-  if (!error) return false;
+  if (!error)
+    return false;
   const code = String(error.code || "").trim().toUpperCase();
   const combined = `${error.message || ""} ${error.details || ""}`.toLowerCase();
   return code === "42501" || combined.includes("forbidden") || combined.includes("permission denied") || combined.includes("row-level security");
@@ -29722,7 +30241,8 @@ var isPermissionDeniedError = (error) => {
 var getUserProfile = async (uid, deps) => {
   const db = deps?.db || supabase;
   const { data: profile } = await db.from("profiles").select("*").eq("id", uid).maybeSingle();
-  if (profile) return profile;
+  if (profile)
+    return profile;
   const { data: user } = await db.from("users").select("*").or(`id.eq.${uid},uid.eq.${uid}`).maybeSingle();
   return user || null;
 };
@@ -29730,7 +30250,8 @@ var MAX_AVATAR_DATA_URL_LENGTH = 2 * 1024 * 1024;
 var SAFE_AVATAR_DATA_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 var validateAvatarUrl = (rawUrl) => {
   const trimmed = String(rawUrl ?? "").trim();
-  if (!trimmed) return "";
+  if (!trimmed)
+    return "";
   if (trimmed.length > MAX_AVATAR_DATA_URL_LENGTH) {
     throw createHttpError("Avatar URL or image data is too large.", 400);
   }
@@ -29779,7 +30300,8 @@ var INELIGIBLE_ORDER_PROVISIONING_STATUSES = /* @__PURE__ */ new Set([
 ]);
 var SELECTABLE_ORDER_STATUSES = /* @__PURE__ */ new Set(["approved", "completed", "active"]);
 var isRowDeleted = (row) => {
-  if (!row || typeof row !== "object") return false;
+  if (!row || typeof row !== "object")
+    return false;
   return row.deleted === true || row.is_deleted === true || Boolean(String(row.deleted_at || "").trim()) || Boolean(String(row.deleted_from_panel_at || "").trim());
 };
 var validateSelectableVpnUuidForUser = async (uid, rawUuid, db = supabase) => {
@@ -29864,7 +30386,8 @@ var validateSelectableVpnUuidForUser = async (uid, rawUuid, db = supabase) => {
     }
   }
   for (const linkedOrderId of linkedOrderIds) {
-    if (!linkedOrderId) continue;
+    if (!linkedOrderId)
+      continue;
     const isUuidOrderId = UUID_REGEX2.test(linkedOrderId);
     const { data: byOrderIdRows, error: byOrderErr } = await db.from("orders").select("*").eq(isUuidOrderId ? "id" : "order_id", linkedOrderId);
     if (byOrderErr) {
@@ -29964,7 +30487,8 @@ var updateUserProfile = async (uid, data, deps) => {
     selectionSessionSeqMap.set(seqKey, { maxSeq: selectionSeq, updatedAt: nowMs });
   }
   const assertSelectionStillCurrent = () => {
-    if (!isVpnSelectionUpdate) return;
+    if (!isVpnSelectionUpdate)
+      return;
     if (deps?.shouldAbort?.()) {
       throw createHttpError(
         "Request closed or timed out before saving VPN selection.",
@@ -29988,11 +30512,16 @@ var updateUserProfile = async (uid, data, deps) => {
     const allowedData = {
       updated_at: (/* @__PURE__ */ new Date()).toISOString()
     };
-    if (payload.full_name !== void 0) allowedData.full_name = String(payload.full_name || "").trim().slice(0, 120);
-    if (payload.phone !== void 0) allowedData.phone = String(payload.phone || "").trim().slice(0, 40);
-    if (payload.country !== void 0) allowedData.country = String(payload.country || "").trim().slice(0, 80);
-    if (payload.address !== void 0) allowedData.address = String(payload.address || "").trim().slice(0, 300);
-    if (payload.avatar_url !== void 0) allowedData.avatar_url = validateAvatarUrl(payload.avatar_url);
+    if (payload.full_name !== void 0)
+      allowedData.full_name = String(payload.full_name || "").trim().slice(0, 120);
+    if (payload.phone !== void 0)
+      allowedData.phone = String(payload.phone || "").trim().slice(0, 40);
+    if (payload.country !== void 0)
+      allowedData.country = String(payload.country || "").trim().slice(0, 80);
+    if (payload.address !== void 0)
+      allowedData.address = String(payload.address || "").trim().slice(0, 300);
+    if (payload.avatar_url !== void 0)
+      allowedData.avatar_url = validateAvatarUrl(payload.avatar_url);
     if (isVpnSelectionUpdate) {
       const rawActive = payload.active_vpn_uuid;
       const rawUuid = payload.uuid;
@@ -30033,8 +30562,10 @@ var updateUserProfile = async (uid, data, deps) => {
     assertSelectionStillCurrent();
     const buildLegacySchemaFallbackData = (base, missingErr) => {
       const fallback = { updated_at: base.updated_at };
-      if (base.full_name !== void 0) fallback.full_name = base.full_name;
-      if (base.phone !== void 0) fallback.phone = base.phone;
+      if (base.full_name !== void 0)
+        fallback.full_name = base.full_name;
+      if (base.phone !== void 0)
+        fallback.phone = base.phone;
       if (base.uuid !== void 0 && !isConfirmedMissingColumnError2(missingErr, "uuid")) {
         fallback.uuid = base.uuid;
       }
@@ -30636,7 +31167,8 @@ var router10 = Router10();
 function safeCompareSecret(provided, expected) {
   const a = Buffer.from(provided, "utf8");
   const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length) return false;
+  if (a.length !== b.length)
+    return false;
   return crypto8.timingSafeEqual(a, b);
 }
 var telegramWebhookHandler = async (req, res) => {
@@ -30739,9 +31271,11 @@ app.get(["/api/health", "/health"], (_req, res) => {
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
+      if (!origin)
+        return callback(null, true);
       const normalized = origin.trim().replace(/\/+$/, "");
-      if (allowedOrigins.has(normalized)) return callback(null, true);
+      if (allowedOrigins.has(normalized))
+        return callback(null, true);
       try {
         const parsed = new URL(normalized);
         const host = parsed.hostname.toLowerCase();

@@ -5323,9 +5323,9 @@ test('56. Genuine database, permission, network, timeout, and customer_uid error
       ],
     });
 
-  // Case A: Permission denied (42501) on optional user_id query MUST NOT be suppressed
+  // Case A: Permission denied (42501) on vpn_configs.customer_uid MUST NOT be suppressed
   const permDeniedDb = createProductionSchemaCustomerDb(makeBase(), {
-    vpnConfigsUserIdError: { code: '42501', message: 'permission denied for table vpn_configs' },
+    vpnConfigsCustomerUidError: { code: '42501', message: 'permission denied for table vpn_configs' },
   });
   await assert.rejects(
     () =>
@@ -5343,9 +5343,9 @@ test('56. Genuine database, permission, network, timeout, and customer_uid error
       /permission denied/i.test(String(err?.message || ''))
   );
 
-  // Case B: Network failure on optional user_id query MUST NOT be suppressed
+  // Case B: Network failure on vpn_configs.customer_uid MUST NOT be suppressed
   const networkFailDb = createProductionSchemaCustomerDb(makeBase(), {
-    vpnConfigsUserIdError: { message: 'TypeError: fetch failed: ECONNREFUSED' },
+    vpnConfigsCustomerUidError: { message: 'TypeError: fetch failed: ECONNREFUSED' },
   });
   await assert.rejects(
     () =>
@@ -5363,9 +5363,9 @@ test('56. Genuine database, permission, network, timeout, and customer_uid error
       /fetch failed/i.test(String(err?.message || ''))
   );
 
-  // Case C: Statement timeout (57014) on optional user_id query MUST NOT be suppressed
+  // Case C: Statement timeout (57014) on vpn_configs.customer_uid MUST NOT be suppressed
   const timeoutDb = createProductionSchemaCustomerDb(makeBase(), {
-    vpnConfigsUserIdError: { code: '57014', message: 'canceling statement due to statement timeout' },
+    vpnConfigsCustomerUidError: { code: '57014', message: 'canceling statement due to statement timeout' },
   });
   await assert.rejects(
     () =>
@@ -5383,7 +5383,7 @@ test('56. Genuine database, permission, network, timeout, and customer_uid error
       /statement timeout/i.test(String(err?.message || ''))
   );
 
-  // Case D: Error on primary customer_uid query MUST NEVER be suppressed (even if missing-column)
+  // Case D: Missing-column error on primary customer_uid query MUST NEVER be suppressed
   const primaryFailDb = createProductionSchemaCustomerDb(makeBase(), {
     vpnConfigsCustomerUidError: { code: '42703', message: 'column vpn_configs.customer_uid does not exist' },
     vpnConfigsUserIdError: null,
@@ -5406,9 +5406,10 @@ test('56. Genuine database, permission, network, timeout, and customer_uid error
 });
 
 // ---------------------------------------------------------------------------
-// 57. Alternative schema where vpn_configs.user_id exists continues to work with strict customer isolation
+// 57. Verified production schema queries vpn_configs strictly by customer_uid (never user_id)
+//     with strict customer ownership isolation
 // ---------------------------------------------------------------------------
-test('57. Alternative schema where vpn_configs.user_id exists continues to resolve customer configs with strict ownership isolation', async () => {
+test('57. Verified production schema queries vpn_configs strictly by customer_uid (never user_id) with strict ownership isolation', async () => {
   resetXuiServiceCachesForTests();
   resetLastKnownClientTrafficCacheForTests();
 
@@ -5438,7 +5439,7 @@ test('57. Alternative schema where vpn_configs.user_id exists continues to resol
     vpn_configs: [
       {
         id: 'cfg-alt-1',
-        user_id: uid, // Alternative schema row using user_id
+        customer_uid: uid, // Verified production schema column
         uuid: uuidMine,
         inbound_id: 7,
         status: 'active',
@@ -5448,7 +5449,7 @@ test('57. Alternative schema where vpn_configs.user_id exists continues to resol
       },
       {
         id: 'cfg-alt-other',
-        user_id: 'uid-someone-else',
+        customer_uid: 'uid-someone-else',
         uuid: uuidOther,
         inbound_id: 8,
         status: 'active',
@@ -5459,8 +5460,9 @@ test('57. Alternative schema where vpn_configs.user_id exists continues to resol
     ],
   });
 
-  const altDb = createProductionSchemaCustomerDb(baseDb, {
-    vpnConfigsUserIdError: null,
+  // Fail loudly if vpn_configs.user_id is ever queried again
+  const prodOnlyDb = createProductionSchemaCustomerDb(baseDb, {
+    vpnConfigsUserIdError: { code: '42703', message: 'column vpn_configs.user_id does not exist' },
   });
 
   const liveIb7 = makeInbound(7, [
@@ -5468,8 +5470,8 @@ test('57. Alternative schema where vpn_configs.user_id exists continues to resol
   ]);
 
   const res = await getMyConfigs(uid, email, undefined, {
-    dbClient: altDb,
-    adminDbClient: altDb,
+    dbClient: prodOnlyDb,
+    adminDbClient: prodOnlyDb,
     currentPanelIdentity: PANEL_A_ID,
     getCachedInboundsFn: async () => [],
     getLiveInboundFn: async (id) => (id === 7 ? liveIb7 : null),

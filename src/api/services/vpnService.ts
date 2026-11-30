@@ -1428,39 +1428,62 @@ export const getMyConfigs = async (
     }
   };
 
-  // Query vpn_configs scoped strictly to this customer using the production customer_uid column.
-  // Optional user_id compatibility is retained for alternative schemas ONLY when it succeeds or
-  // fails with a specifically confirmed missing-column error (42703/PGRST204 for vpn_configs.user_id).
-  // Genuine database, permission, network, or timeout errors are never suppressed.
+  // Phase 1 Performance Optimization:
+  // 1. Query vpn_configs strictly by verified production column `customer_uid` (never querying
+  //    nonexistent `vpn_configs.user_id` which caused a guaranteed PostgREST HTTP 400 per request).
+  // 2. Run the 4 independent customer-scoped Supabase queries in a single bounded parallel batch
+  //    (max concurrency = 4 to stay well within Northflank 0.2 vCPU / 512 MB limits).
+  // 3. Preserve strict fail-closed error propagation — failed or incomplete queries throw
+  //    createCustomerQueryFailureError and are NEVER treated as VPN deletion.
+  const [
+    vpnConfigsByCustomerUidRes,
+    ordersByUidRes,
+    ordersByEmailRes,
+    vpnAccountsByUidRes,
+  ]: any[] = await Promise.all([
+    userUid
+      ? runRequiredCustomerStage('vpn_configs_query', () =>
+          db.from('vpn_configs').select('*').eq('customer_uid', userUid)
+        ).catch((e: any) => {
+          throw createCustomerQueryFailureError('vpn_configs_query', e);
+        })
+      : Promise.resolve(null),
+    userUid
+      ? runRequiredCustomerStage('orders_by_uid_query', () =>
+          db.from('orders').select('*').eq('customer_id', userUid)
+        ).catch((e: any) => {
+          throw createCustomerQueryFailureError('orders_by_uid_query', e);
+        })
+      : Promise.resolve(null),
+    userEmail
+      ? runRequiredCustomerStage('orders_by_email_query', () =>
+          db.from('orders').select('*').ilike('email', userEmail)
+        ).catch((e: any) => {
+          throw createCustomerQueryFailureError('orders_by_email_query', e);
+        })
+      : Promise.resolve(null),
+    userUid
+      ? runRequiredCustomerStage('vpn_accounts_by_uid_query', () => {
+          const q = db.from('vpn_accounts').select('*').eq('user_id', userUid);
+          return typeof q?.order === 'function' ? q.order('created_at', { ascending: false }) : q;
+        }).catch((e: any) => {
+          throw createCustomerQueryFailureError('vpn_accounts_by_uid_query', e);
+        })
+      : Promise.resolve(null),
+  ]);
+
   const vpnConfigsMap = new Map<string, any>();
   if (userUid) {
-    try {
-      const [byCustomerUidRes, byUserIdRes] = await runRequiredCustomerStage('vpn_configs_query', () =>
-        Promise.all([
-          db.from('vpn_configs').select('*').eq('customer_uid', userUid),
-          db.from('vpn_configs').select('*').eq('user_id', userUid),
-        ])
-      );
-      if (byCustomerUidRes?.error) {
-        throw createCustomerQueryFailureError('vpn_configs_customer_uid', byCustomerUidRes.error);
-      }
-      const userIdMissingColumnOnly = Boolean(
-        byUserIdRes?.error && isConfirmedMissingColumnError(byUserIdRes.error, 'vpn_configs', 'user_id')
-      );
-      if (byUserIdRes?.error && !userIdMissingColumnOnly) {
-        throw createCustomerQueryFailureError('vpn_configs_user_id', byUserIdRes.error);
-      }
-      const combinedCfgs = [
-        ...(Array.isArray(byCustomerUidRes?.data) ? byCustomerUidRes.data : []),
-        ...(!userIdMissingColumnOnly && Array.isArray(byUserIdRes?.data) ? byUserIdRes.data : []),
-      ];
-      combinedCfgs.forEach((cfg: any) => {
-        const key = String(cfg.id || cfg.uuid || cfg.order_id || Math.random());
-        vpnConfigsMap.set(key, cfg);
-      });
-    } catch (e: any) {
-      throw createCustomerQueryFailureError('vpn_configs_query', e);
+    if (vpnConfigsByCustomerUidRes?.error) {
+      throw createCustomerQueryFailureError('vpn_configs_customer_uid', vpnConfigsByCustomerUidRes.error);
     }
+    const fetchedCfgs = Array.isArray(vpnConfigsByCustomerUidRes?.data)
+      ? vpnConfigsByCustomerUidRes.data
+      : [];
+    fetchedCfgs.forEach((cfg: any) => {
+      const key = String(cfg.id || cfg.uuid || cfg.order_id || Math.random());
+      vpnConfigsMap.set(key, cfg);
+    });
   }
   const vpnConfigsData = Array.from(vpnConfigsMap.values());
   const confirmedDeletedUuids = new Set<string>();
@@ -1542,55 +1565,41 @@ export const getMyConfigs = async (
     recordInboundForUuidAndOrder(normUuid, ordIdStr, cfg.inbound_id);
   });
 
-  // Query orders table scoped strictly to this customer (by customer_id and legacy email fallback)
+  // Process orders table results scoped strictly to this customer (UID first, then legacy email fallback)
   const ordersById = new Map<string, any>();
   if (userUid) {
-    try {
-      const ordersByUidRes: any = await runRequiredCustomerStage('orders_by_uid_query', () =>
-        db.from('orders').select('*').eq('customer_id', userUid)
-      );
-      if (ordersByUidRes?.error) {
-        throw createCustomerQueryFailureError('orders_by_uid_query', ordersByUidRes.error);
-      }
-      const ordersByUid = ordersByUidRes?.data;
-      if (Array.isArray(ordersByUid)) {
-        ordersByUid.forEach((ord: any) => {
-          const key = String(ord.id || ord.order_id || Math.random());
-          ordersById.set(key, ord);
-        });
-      }
-    } catch (e: any) {
-      throw createCustomerQueryFailureError('orders_by_uid_query', e);
+    if (ordersByUidRes?.error) {
+      throw createCustomerQueryFailureError('orders_by_uid_query', ordersByUidRes.error);
+    }
+    const ordersByUid = ordersByUidRes?.data;
+    if (Array.isArray(ordersByUid)) {
+      ordersByUid.forEach((ord: any) => {
+        const key = String(ord.id || ord.order_id || Math.random());
+        ordersById.set(key, ord);
+      });
     }
   }
   if (userEmail) {
-    try {
-      const ordersByEmailRes: any = await runRequiredCustomerStage('orders_by_email_query', () =>
-        db.from('orders').select('*').ilike('email', userEmail)
-      );
-      if (ordersByEmailRes?.error) {
-        throw createCustomerQueryFailureError('orders_by_email_query', ordersByEmailRes.error);
-      }
-      const ordersByEmail = ordersByEmailRes?.data;
-      if (Array.isArray(ordersByEmail)) {
-        ordersByEmail.forEach((ord: any) => {
-          const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || '').trim();
-          const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || '').trim().toLowerCase();
-          if (userUid && docUid && docUid !== userUid) {
-            if (cUuid) conflictingOwnershipUuids.add(cUuid);
-            if (ord.id) conflictingOwnershipOrderIds.add(String(ord.id).trim());
-            if (ord.order_id) conflictingOwnershipOrderIds.add(String(ord.order_id).trim());
-            return;
-          }
-          // Only include email-matched rows when they belong to this UID or have no UID recorded
-          if (!userUid || !docUid || docUid === userUid) {
-            const key = String(ord.id || ord.order_id || Math.random());
-            ordersById.set(key, ord);
-          }
-        });
-      }
-    } catch (e: any) {
-      throw createCustomerQueryFailureError('orders_by_email_query', e);
+    if (ordersByEmailRes?.error) {
+      throw createCustomerQueryFailureError('orders_by_email_query', ordersByEmailRes.error);
+    }
+    const ordersByEmail = ordersByEmailRes?.data;
+    if (Array.isArray(ordersByEmail)) {
+      ordersByEmail.forEach((ord: any) => {
+        const docUid = String(ord.customer_id || ord.customerUid || ord.customerId || ord.uid || ord.userId || '').trim();
+        const cUuid = String(ord.client_uuid || ord.vpn_credentials?.password || ord.uuid || '').trim().toLowerCase();
+        if (userUid && docUid && docUid !== userUid) {
+          if (cUuid) conflictingOwnershipUuids.add(cUuid);
+          if (ord.id) conflictingOwnershipOrderIds.add(String(ord.id).trim());
+          if (ord.order_id) conflictingOwnershipOrderIds.add(String(ord.order_id).trim());
+          return;
+        }
+        // Only include email-matched rows when they belong to this UID or have no UID recorded
+        if (!userUid || !docUid || docUid === userUid) {
+          const key = String(ord.id || ord.order_id || Math.random());
+          ordersById.set(key, ord);
+        }
+      });
     }
   }
   const allOrders: any[] = Array.from(ordersById.values());
@@ -1671,30 +1680,47 @@ export const getMyConfigs = async (
     }
   };
 
-  // Defense-in-depth: also inspect vpn_entitlement_grants for this customer's orders
-  // so revoked / revoke_failed grants are strictly excluded from active configs and
-  // authoritative inbound_id / revoke_reason / quota metadata are available.
+  if (userUid && vpnAccountsByUidRes?.error) {
+    throw createCustomerQueryFailureError('vpn_accounts_by_uid_query', vpnAccountsByUidRes.error);
+  }
+  let vpnAccs: any[] =
+    userUid && Array.isArray(vpnAccountsByUidRes?.data) ? vpnAccountsByUidRes.data : [];
+  const needVpnAccountsEmailFallback = vpnAccs.length === 0 && Boolean(userEmail);
+
+  // Batch 2 (bounded max concurrency = 2): run order-scoped entitlement grants lookup and
+  // legacy vpn_accounts email fallback (only when UID lookup returned 0 rows) in parallel.
   const customerOrderRowIds = allOrders
     .map(ord => (ord?.id ? String(ord.id).trim() : ''))
     .filter(Boolean);
-  if (customerOrderRowIds.length > 0 && adminDb) {
-    try {
-      const grantsRes: any = await runRequiredCustomerStage('vpn_entitlement_grants_by_order_query', () =>
-        adminDb
-          .from('vpn_entitlement_grants')
-          .select('*')
-          .in('order_id', customerOrderRowIds)
-      );
-      const grants = grantsRes?.data;
-      if (Array.isArray(grants)) {
-        grants.forEach(registerGrantRow);
-      }
-    } catch (grantErr: any) {
-      if (grantErr?.code === 'CUSTOMER_REQUEST_DEADLINE_EXCEEDED') {
-        throw grantErr;
-      }
-      // Non-blocking if table or rows are absent
+
+  const [grantsByOrderOutcome, vpnAccountsByEmailRes]: any[] = await Promise.all([
+    customerOrderRowIds.length > 0 && adminDb
+      ? runRequiredCustomerStage('vpn_entitlement_grants_by_order_query', () =>
+          adminDb
+            .from('vpn_entitlement_grants')
+            .select('*')
+            .in('order_id', customerOrderRowIds)
+        )
+          .then((res: any) => ({ ok: true, res }))
+          .catch((grantErr: any) => ({ ok: false, error: grantErr }))
+      : Promise.resolve({ ok: true, res: null }),
+    needVpnAccountsEmailFallback
+      ? runRequiredCustomerStage('vpn_accounts_by_email_query', () => {
+          const q = db.from('vpn_accounts').select('*').eq('email', userEmail);
+          return typeof q?.order === 'function' ? q.order('created_at', { ascending: false }) : q;
+        }).catch((e: any) => {
+          throw createCustomerQueryFailureError('vpn_accounts_by_email_query', e);
+        })
+      : Promise.resolve(null),
+  ]);
+
+  if (!grantsByOrderOutcome.ok) {
+    if (grantsByOrderOutcome.error?.code === 'CUSTOMER_REQUEST_DEADLINE_EXCEEDED') {
+      throw grantsByOrderOutcome.error;
     }
+    // Non-blocking if table or rows are absent
+  } else if (Array.isArray(grantsByOrderOutcome.res?.data)) {
+    grantsByOrderOutcome.res.data.forEach(registerGrantRow);
   }
 
   const configs: any[] = [];
@@ -1703,27 +1729,14 @@ export const getMyConfigs = async (
   const vpnAccountsByUuidList = new Map<string, any[]>();
   const ownerMatchedVpnAccs: any[] = [];
 
-  // 1. Query vpn_accounts table using authenticated UID first (Pass 1 indexes records and detects
+  // 1. Process vpn_accounts results (Pass 1 indexes records and detects
   //    mixed deleted + non-deleted sibling states BEFORE finalizing UUID-level deletion sets).
   try {
-    let vpnAccs: any[] = [];
-    if (userUid) {
-      const byUidRes: any = await runRequiredCustomerStage('vpn_accounts_by_uid_query', () =>
-        db.from('vpn_accounts').select('*').eq('user_id', userUid).order('created_at', { ascending: false })
-      );
-      if (byUidRes?.error) {
-        throw createCustomerQueryFailureError('vpn_accounts_by_uid_query', byUidRes.error);
+    if (needVpnAccountsEmailFallback) {
+      if (vpnAccountsByEmailRes?.error) {
+        throw createCustomerQueryFailureError('vpn_accounts_by_email_query', vpnAccountsByEmailRes.error);
       }
-      if (Array.isArray(byUidRes?.data)) vpnAccs = byUidRes.data;
-    }
-    if (vpnAccs.length === 0 && userEmail) {
-      const byEmailRes: any = await runRequiredCustomerStage('vpn_accounts_by_email_query', () =>
-        db.from('vpn_accounts').select('*').eq('email', userEmail).order('created_at', { ascending: false })
-      );
-      if (byEmailRes?.error) {
-        throw createCustomerQueryFailureError('vpn_accounts_by_email_query', byEmailRes.error);
-      }
-      const byEmail = byEmailRes?.data;
+      const byEmail = vpnAccountsByEmailRes?.data;
       if (Array.isArray(byEmail)) {
         // Only accept records that either match userUid or have no conflicting user_id
         vpnAccs = byEmail.filter(acc => {
