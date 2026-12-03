@@ -134,3 +134,9 @@ export const adminDiagnosticRateLimit = createRateLimiter({
   message: 'Too many synchronization diagnostic requests. Please wait before running another diagnostic scan.',
 });
 
+export const adminAnalyticsRateLimit = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 60,
+  keyPrefix: 'admin_sales_analytics',
+  message: 'Too many analytics requests. Please wait a moment before refreshing.',
+});

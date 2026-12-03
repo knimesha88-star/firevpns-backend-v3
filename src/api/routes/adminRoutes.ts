@@ -90,13 +90,21 @@ router.get('/ai-settings', getAdminAiSettingsHandler);
 router.post('/ai-settings', saveAdminAiSettingsHandler);
 
 // Admin Read-Only Synchronization Diagnostics routes (strictly read-only, opt-in direct probes)
-import { adminDiagnosticRateLimit } from '../middleware/rateLimitMiddleware.js';
+import { adminDiagnosticRateLimit, adminAnalyticsRateLimit } from '../middleware/rateLimitMiddleware.js';
 import {
   getSyncDiagnosticsHandler,
   getSyncDiagnosticsCsvHandler,
 } from '../controllers/syncDiagnosticsController.js';
+import {
+  getSalesAnalyticsHandler,
+  getSalesAnalyticsCsvHandler,
+} from '../controllers/analyticsController.js';
 router.get('/sync-diagnostics', adminDiagnosticRateLimit, getSyncDiagnosticsHandler);
 router.get('/sync-diagnostics/csv', adminDiagnosticRateLimit, getSyncDiagnosticsCsvHandler);
+
+// Admin Read-Only Sales & Revenue Analytics routes (Asia/Colombo, LKR, zero PII)
+router.get('/analytics/sales', adminAnalyticsRateLimit, getSalesAnalyticsHandler);
+router.get('/analytics/sales/csv', adminAnalyticsRateLimit, getSalesAnalyticsCsvHandler);
 
 export default router;
 
