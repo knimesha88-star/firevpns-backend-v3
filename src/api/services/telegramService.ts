@@ -1245,18 +1245,27 @@ export const sanitizeTelegramErrorMessage = (err: any): string => {
   return redacted.slice(0, 180);
 };
 
+const sanitizeWebhookUrlForLog = (rawUrl: string): string => {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return '[INVALID_WEBHOOK_URL]';
+  }
+};
+
 export const answerTelegramCallbackQuery = async (
   callbackQueryId: string,
   text?: string,
   showAlert = false,
   fetchFn: typeof fetch = fetch
-): Promise<void> => {
+): Promise<boolean> => {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  if (!botToken || !callbackQueryId) return;
+  if (!botToken || !callbackQueryId) return false;
 
   try {
     const url = `https://api.telegram.org/bot${botToken}/answerCallbackQuery`;
-    await fetchFn(url, {
+    const response = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(6000),
@@ -1266,8 +1275,20 @@ export const answerTelegramCallbackQuery = async (
         show_alert: showAlert,
       }),
     });
+    const resJson: any = await response.json().catch(() => null);
+    if (!response.ok || resJson?.ok === false) {
+      const reason = sanitizeTelegramErrorMessage({
+        message: resJson?.description || `HTTP ${response.status}`,
+      });
+      console.warn(
+        `[TelegramService] answerCallbackQuery rejected by Telegram (http=${response.status}, error_code=${resJson?.error_code ?? 'unknown'}, reason=${reason}).`
+      );
+      return false;
+    }
+    return true;
   } catch (err: any) {
     console.warn('[TelegramService] Failed to answerCallbackQuery:', sanitizeTelegramErrorMessage(err));
+    return false;
   }
 };
 
@@ -1276,9 +1297,9 @@ export const sendTelegramFollowUpMessage = async (
   text: string,
   replyToMessageId?: number,
   fetchFn: typeof fetch = fetch
-): Promise<void> => {
+): Promise<boolean> => {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  if (!botToken || !chatId || !text) return;
+  if (!botToken || !chatId || !text) return false;
 
   try {
     const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
@@ -1291,27 +1312,40 @@ export const sendTelegramFollowUpMessage = async (
       bodyPayload.reply_to_message_id = replyToMessageId;
       bodyPayload.allow_sending_without_reply = true;
     }
-    await fetchFn(url, {
+    const response = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(6000),
       body: JSON.stringify(bodyPayload),
     });
+    const resJson: any = await response.json().catch(() => null);
+    if (!response.ok || resJson?.ok === false) {
+      const reason = sanitizeTelegramErrorMessage({
+        message: resJson?.description || `HTTP ${response.status}`,
+      });
+      console.warn(
+        `[TelegramService] Failed to send follow-up message (http=${response.status}, reason=${reason}).`
+      );
+      return false;
+    }
+    return true;
   } catch (err: any) {
     console.warn('[TelegramService] Failed to send follow-up error message:', sanitizeTelegramErrorMessage(err));
+    return false;
   }
 };
 
 const removeTelegramMessageInlineKeyboard = async (
   chatId: string | number,
-  messageId: number
-): Promise<void> => {
+  messageId: number,
+  fetchFn: typeof fetch = fetch
+): Promise<boolean> => {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  if (!botToken || !chatId || !messageId) return;
+  if (!botToken || !chatId || !messageId) return false;
 
   try {
     const url = `https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`;
-    await fetch(url, {
+    const response = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(6000),
@@ -1321,8 +1355,10 @@ const removeTelegramMessageInlineKeyboard = async (
         reply_markup: { inline_keyboard: [] },
       }),
     });
+    return response.ok;
   } catch {
     // Ignore if already removed
+    return false;
   }
 };
 
@@ -1387,18 +1423,21 @@ LKR ${priceStr}
 ${statusSection}`;
 };
 
-export const editTelegramOrderMessage = async (params: {
-  chatId: string | number;
-  messageId: number;
-  originalText?: string;
-  order?: any;
-  finalStatus: 'APPROVED' | 'REJECTED';
-  adminLabel?: string;
-  uuid?: string;
-  reason?: string;
-}): Promise<void> => {
+export const editTelegramOrderMessage = async (
+  params: {
+    chatId: string | number;
+    messageId: number;
+    originalText?: string;
+    order?: any;
+    finalStatus: 'APPROVED' | 'REJECTED';
+    adminLabel?: string;
+    uuid?: string;
+    reason?: string;
+  },
+  fetchFn: typeof fetch = fetch
+): Promise<boolean> => {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  if (!botToken || !params.chatId || !params.messageId) return;
+  if (!botToken || !params.chatId || !params.messageId) return false;
 
   const updatedText = buildUpdatedOrderTelegramText(
     params.originalText,
@@ -1414,7 +1453,7 @@ export const editTelegramOrderMessage = async (params: {
 
   try {
     const url = `https://api.telegram.org/bot${botToken}/editMessageText`;
-    const response = await fetch(url, {
+    const response = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(8000),
@@ -1426,13 +1465,24 @@ export const editTelegramOrderMessage = async (params: {
       }),
     });
 
-    if (!response.ok) {
+    const resJson: any = await response.json().catch(() => null);
+    if (!response.ok || resJson?.ok === false) {
+      const desc = String(resJson?.description || '');
+      if (desc.toLowerCase().includes('message is not modified')) {
+        return true;
+      }
+      console.warn(
+        `[TelegramService] editTelegramOrderMessage rejected (http=${response.status}, reason=${sanitizeTelegramErrorMessage({ message: desc || `HTTP ${response.status}` })}).`
+      );
       // Ensure inline buttons are still removed even if editMessageText had a minor warning
-      await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId);
+      await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId, fetchFn);
+      return false;
     }
+    return true;
   } catch (err: any) {
-    console.warn('[TelegramService] Failed to editTelegramOrderMessage:', err?.message || err);
-    await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId);
+    console.warn('[TelegramService] Failed to editTelegramOrderMessage:', sanitizeTelegramErrorMessage(err));
+    await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId, fetchFn);
+    return false;
   }
 };
 
@@ -1576,19 +1626,22 @@ LKR ${amount}
 ${statusSection}`;
 };
 
-export const editTelegramRenewMessage = async (params: {
-  chatId: string | number;
-  messageId: number;
-  originalText?: string;
-  renewRow?: any;
-  finalStatus: 'APPROVED' | 'REJECTED';
-  adminLabel?: string;
-  uuid?: string;
-  newExpiry?: string;
-  reason?: string;
-}): Promise<void> => {
+export const editTelegramRenewMessage = async (
+  params: {
+    chatId: string | number;
+    messageId: number;
+    originalText?: string;
+    renewRow?: any;
+    finalStatus: 'APPROVED' | 'REJECTED';
+    adminLabel?: string;
+    uuid?: string;
+    newExpiry?: string;
+    reason?: string;
+  },
+  fetchFn: typeof fetch = fetch
+): Promise<boolean> => {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  if (!botToken || !params.chatId || !params.messageId) return;
+  if (!botToken || !params.chatId || !params.messageId) return false;
 
   const updatedText = buildUpdatedRenewTelegramText(
     params.originalText,
@@ -1605,7 +1658,7 @@ export const editTelegramRenewMessage = async (params: {
 
   try {
     const url = `https://api.telegram.org/bot${botToken}/editMessageText`;
-    const response = await fetch(url, {
+    const response = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(8000),
@@ -1617,12 +1670,23 @@ export const editTelegramRenewMessage = async (params: {
       }),
     });
 
-    if (!response.ok) {
-      await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId);
+    const resJson: any = await response.json().catch(() => null);
+    if (!response.ok || resJson?.ok === false) {
+      const desc = String(resJson?.description || '');
+      if (desc.toLowerCase().includes('message is not modified')) {
+        return true;
+      }
+      console.warn(
+        `[TelegramService] editTelegramRenewMessage rejected (http=${response.status}, reason=${sanitizeTelegramErrorMessage({ message: desc || `HTTP ${response.status}` })}).`
+      );
+      await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId, fetchFn);
+      return false;
     }
+    return true;
   } catch (err: any) {
-    console.warn('[TelegramService] Failed to editTelegramRenewMessage:', err?.message || err);
-    await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId);
+    console.warn('[TelegramService] Failed to editTelegramRenewMessage:', sanitizeTelegramErrorMessage(err));
+    await removeTelegramMessageInlineKeyboard(params.chatId, params.messageId, fetchFn);
+    return false;
   }
 };
 
@@ -1692,7 +1756,8 @@ export const syncRenewTelegramInlineMessage = async (
  */
 export const verifyTelegramAdminAuthorization = async (
   fromUserId: string | number | undefined,
-  messageChatId?: string | number | undefined
+  messageChatId?: string | number | undefined,
+  fetchFn: typeof fetch = fetch
 ): Promise<{ authorized: boolean; reason?: string }> => {
   if (fromUserId === undefined || fromUserId === null || String(fromUserId).trim() === '') {
     return { authorized: false, reason: 'Missing Telegram user ID' };
@@ -1742,7 +1807,7 @@ export const verifyTelegramAdminAuthorization = async (
     }
     try {
       const url = `https://api.telegram.org/bot${botToken}/getChatMember`;
-      const res = await fetch(url, {
+      const res = await fetchFn(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: AbortSignal.timeout(6000),
@@ -1757,9 +1822,16 @@ export const verifyTelegramAdminAuthorization = async (
         if (memberStatus === 'creator' || memberStatus === 'administrator') {
           return { authorized: true };
         }
+        console.warn(
+          `[TelegramService] getChatMember denied user ${normalizedUserId} in configured admin chat (member_status=${memberStatus || 'unknown'}).`
+        );
+      } else {
+        console.warn(
+          `[TelegramService] getChatMember returned HTTP ${res.status} while verifying user ${normalizedUserId}.`
+        );
       }
     } catch (err: any) {
-      console.warn('[TelegramService] getChatMember verification error:', err?.message || err);
+      console.warn('[TelegramService] getChatMember verification error:', sanitizeTelegramErrorMessage(err));
     }
   }
 
@@ -1769,25 +1841,35 @@ export const verifyTelegramAdminAuthorization = async (
   };
 };
 
-const fetchOrderFromSupabaseForTelegram = async (rawOrderId: string): Promise<any | null> => {
+const fetchOrderFromSupabaseForTelegram = async (
+  rawOrderId: string,
+  dbClient: any = supabaseAdmin
+): Promise<any | null> => {
   const cleanId = String(rawOrderId || '').trim();
   if (!cleanId) return null;
 
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
   if (isUuid) {
-    const { data } = await supabaseAdmin
+    const { data, error } = await dbClient
       .from('orders')
       .select('*')
       .or(`id.eq.${cleanId},order_id.eq.${cleanId}`)
       .maybeSingle();
+    if (error) {
+      throw error;
+    }
     if (data) return data;
   }
 
-  const { data: byOrderId } = await supabaseAdmin
+  const { data: byOrderId, error: byOrderIdErr } = await dbClient
     .from('orders')
     .select('*')
     .eq('order_id', cleanId)
     .maybeSingle();
+
+  if (byOrderIdErr) {
+    throw byOrderIdErr;
+  }
 
   return byOrderId || null;
 };
@@ -1796,10 +1878,11 @@ export interface HandleTelegramCallbackQueryDeps {
   dbClient?: any;
   fetchFn?: typeof fetch;
   verifyAdminFn?: (fromUserId: any, messageChatId: any) => Promise<{ authorized: boolean; reason?: string }>;
-  answerCallbackFn?: (callbackQueryId: string, text?: string, showAlert?: boolean) => Promise<void>;
-  sendFollowUpFn?: (chatId: string | number, text: string, replyToMessageId?: number) => Promise<void>;
-  editRenewMessageFn?: typeof editTelegramRenewMessage;
-  editOrderMessageFn?: typeof editTelegramOrderMessage;
+  answerCallbackFn?: (callbackQueryId: string, text?: string, showAlert?: boolean) => Promise<boolean | void>;
+  sendFollowUpFn?: (chatId: string | number, text: string, replyToMessageId?: number) => Promise<boolean | void>;
+  editRenewMessageFn?: (params: Parameters<typeof editTelegramRenewMessage>[0]) => Promise<boolean | void>;
+  editOrderMessageFn?: (params: Parameters<typeof editTelegramOrderMessage>[0]) => Promise<boolean | void>;
+  removeInlineKeyboardFn?: (chatId: string | number, messageId: number) => Promise<boolean | void>;
   executeRenewalApprovalFn?: (requestId: string, options?: any) => Promise<any>;
   executeRenewalRejectionFn?: (requestId: string, reason?: string, options?: any) => Promise<any>;
   executeOrderApprovalFn?: (orderId: string, inboundId?: any, options?: any) => Promise<any>;
@@ -1814,17 +1897,92 @@ export const handleTelegramCallbackQuery = async (
 
   const dbClient = deps?.dbClient || supabaseAdmin;
   const fetchFn = deps?.fetchFn || fetch;
-  const verifyAdminFn = deps?.verifyAdminFn || verifyTelegramAdminAuthorization;
-  const answerCallback =
+  const verifyAdminFn =
+    deps?.verifyAdminFn ||
+    ((uid: any, cid: any) => verifyTelegramAdminAuthorization(uid, cid, fetchFn));
+  const rawAnswerCallback =
     deps?.answerCallbackFn ||
     ((qid: string, text?: string, showAlert = false) =>
       answerTelegramCallbackQuery(qid, text, showAlert, fetchFn));
-  const sendFollowUp =
-    deps?.sendFollowUpFn ||
-    ((chatId: string | number, text: string, replyToMessageId?: number) =>
-      sendTelegramFollowUpMessage(chatId, text, replyToMessageId, fetchFn));
-  const editRenewMsg = deps?.editRenewMessageFn || editTelegramRenewMessage;
-  const editOrderMsg = deps?.editOrderMessageFn || editTelegramOrderMessage;
+  const safeAnswerCallback = async (
+    qid: string,
+    text?: string,
+    showAlert = false
+  ): Promise<boolean> => {
+    try {
+      const ackRes = await rawAnswerCallback(qid, text, showAlert);
+      return ackRes !== false;
+    } catch (ackErr: any) {
+      console.warn(
+        '[TelegramService] answerCallback helper threw:',
+        sanitizeTelegramErrorMessage(ackErr)
+      );
+      return false;
+    }
+  };
+  const sendFollowUp = async (
+    chatId: string | number,
+    text: string,
+    replyToMessageId?: number
+  ): Promise<boolean> => {
+    try {
+      const res = deps?.sendFollowUpFn
+        ? await deps.sendFollowUpFn(chatId, text, replyToMessageId)
+        : await sendTelegramFollowUpMessage(chatId, text, replyToMessageId, fetchFn);
+      return res !== false;
+    } catch (followErr: any) {
+      console.warn(
+        '[TelegramService] sendFollowUp helper threw:',
+        sanitizeTelegramErrorMessage(followErr)
+      );
+      return false;
+    }
+  };
+  const editRenewMsg = async (
+    params: Parameters<typeof editTelegramRenewMessage>[0]
+  ): Promise<boolean> => {
+    try {
+      const res = deps?.editRenewMessageFn
+        ? await deps.editRenewMessageFn(params)
+        : await editTelegramRenewMessage(params, fetchFn);
+      return res !== false;
+    } catch (editErr: any) {
+      console.warn(
+        '[TelegramService] editRenewMsg helper threw:',
+        sanitizeTelegramErrorMessage(editErr)
+      );
+      return false;
+    }
+  };
+  const editOrderMsg = async (
+    params: Parameters<typeof editTelegramOrderMessage>[0]
+  ): Promise<boolean> => {
+    try {
+      const res = deps?.editOrderMessageFn
+        ? await deps.editOrderMessageFn(params)
+        : await editTelegramOrderMessage(params, fetchFn);
+      return res !== false;
+    } catch (editErr: any) {
+      console.warn(
+        '[TelegramService] editOrderMsg helper threw:',
+        sanitizeTelegramErrorMessage(editErr)
+      );
+      return false;
+    }
+  };
+  const removeInlineKeyboard = async (
+    chatId: string | number,
+    messageId: number
+  ): Promise<boolean> => {
+    try {
+      const res = deps?.removeInlineKeyboardFn
+        ? await deps.removeInlineKeyboardFn(chatId, messageId)
+        : await removeTelegramMessageInlineKeyboard(chatId, messageId, fetchFn);
+      return res !== false;
+    } catch {
+      return false;
+    }
+  };
 
   const callbackQueryId = String(callbackQuery.id);
   const fromUser = callbackQuery.from || {};
@@ -1841,10 +1999,14 @@ export const handleTelegramCallbackQuery = async (
   const timestamp = new Date().toISOString();
 
   // Parse callback_data: "approve_order:<orderId>", "reject_order:<orderId>", "approve_renew:<requestId>", "reject_renew:<requestId>"
+  // Also preserves legacy "approve:<orderId>" and "reject:<orderId>" notification buttons.
   const match = rawCallbackData.match(
     /^(approve_order|reject_order|approve_renew|reject_renew|approve|reject):([A-Za-z0-9_-]{1,50})$/
   );
   if (!match) {
+    console.warn(
+      `[TelegramService] Ignored malformed callback_query (fromUserId=${fromUserId ?? 'unknown'}, chatId=${messageChatId ?? 'unknown'}, messageId=${messageId || 0}).`
+    );
     logTelegramAdminAction({
       adminId: fromUserId || 'unknown',
       adminUsername: fromUsername,
@@ -1853,7 +2015,7 @@ export const handleTelegramCallbackQuery = async (
       outcome: 'IGNORED_MALFORMED_CALLBACK_DATA',
       timestamp,
     });
-    await answerCallback(callbackQueryId, '⚠️ Unsupported or invalid button action.', true);
+    await safeAnswerCallback(callbackQueryId, '⚠️ Unsupported or invalid button action.', true);
     return;
   }
 
@@ -1868,9 +2030,19 @@ export const handleTelegramCallbackQuery = async (
       : 'REJECT_ORDER';
   const targetOrderId = match[2].trim();
 
+  console.log(
+    `[TelegramService] Received callback_query (action=${actionVerb}, verb=${rawVerb}, target=${targetOrderId}, fromUserId=${fromUserId ?? 'unknown'}, chatId=${messageChatId ?? 'unknown'}, messageId=${messageId || 0}).`
+  );
+
   // 1. Verify Admin Authorization FIRST before trusting ID or performing any DB query
   const authCheck = await verifyAdminFn(fromUserId, messageChatId);
   if (!authCheck.authorized) {
+    const sanitizedAuthReason = sanitizeTelegramErrorMessage({
+      message: authCheck.reason || 'Unauthorized user',
+    });
+    console.warn(
+      `[TelegramService] Callback authorization denied (action=${actionVerb}, target=${targetOrderId}, fromUserId=${fromUserId ?? 'unknown'}, chatId=${messageChatId ?? 'unknown'}, reason=${sanitizedAuthReason}).`
+    );
     logTelegramAdminAction({
       adminId: fromUserId || 'unknown',
       adminUsername: fromUsername,
@@ -1879,7 +2051,7 @@ export const handleTelegramCallbackQuery = async (
       outcome: `DENIED: ${authCheck.reason || 'Unauthorized user'}`,
       timestamp,
     });
-    await answerCallback(
+    await safeAnswerCallback(
       callbackQueryId,
       '⛔ Unauthorized: Only authorized FIREVPNs administrators can approve or reject orders and renewals.',
       true
@@ -1889,7 +2061,7 @@ export const handleTelegramCallbackQuery = async (
 
   // 2. Prevent duplicate concurrent processing on rapid double-clicks
   if (inFlightTelegramOrderActions.has(targetOrderId)) {
-    await answerCallback(
+    await safeAnswerCallback(
       callbackQueryId,
       '⏳ This request is currently being processed. Please wait...',
       false
@@ -1900,15 +2072,19 @@ export const handleTelegramCallbackQuery = async (
   inFlightTelegramOrderActions.add(targetOrderId);
   let lockedDbId = '';
   let lockedCanonicalOrderId = '';
-  let callbackQueryAnswered = false;
+  let initialProcessingAckAttempted = false;
 
   try {
     if (isRenewCallback) {
-      const { data: renewRow } = await dbClient
+      const { data: renewRow, error: renewFetchErr } = await dbClient
         .from('renew_requests')
         .select('*')
         .eq('id', targetOrderId)
         .maybeSingle();
+
+      if (renewFetchErr) {
+        throw renewFetchErr;
+      }
 
       if (!renewRow) {
         logTelegramAdminAction({
@@ -1919,13 +2095,20 @@ export const handleTelegramCallbackQuery = async (
           outcome: 'RENEW_REQUEST_NOT_FOUND',
           timestamp,
         });
-        await answerTelegramCallbackQuery(
+        const ackOk = await safeAnswerCallback(
           callbackQueryId,
           `⚠️ Renewal request "${targetOrderId}" no longer exists in the database.`,
           true
         );
+        if (!ackOk && messageChatId) {
+          await sendFollowUp(
+            messageChatId,
+            `⚠️ Renewal request #${targetOrderId} no longer exists in the database.`,
+            messageId > 0 ? messageId : undefined
+          );
+        }
         if (messageChatId && messageId) {
-          await removeTelegramMessageInlineKeyboard(messageChatId, messageId);
+          await removeInlineKeyboard(messageChatId, messageId);
         }
         return;
       }
@@ -1943,20 +2126,28 @@ export const handleTelegramCallbackQuery = async (
           outcome: 'SKIPPED_ALREADY_APPROVED',
           timestamp,
         });
-        await answerTelegramCallbackQuery(
+        const ackOk = await safeAnswerCallback(
           callbackQueryId,
           `ℹ️ Renewal #${lockedCanonicalOrderId} has already been APPROVED.`,
           true
         );
-        if (messageChatId && messageId) {
-          await editTelegramRenewMessage({
-            chatId: messageChatId,
-            messageId,
-            originalText: originalMessageText,
-            renewRow,
-            finalStatus: 'APPROVED',
-            adminLabel: 'Already Approved',
-          });
+        const editedOk =
+          messageChatId && messageId
+            ? await editRenewMsg({
+                chatId: messageChatId,
+                messageId,
+                originalText: originalMessageText,
+                renewRow,
+                finalStatus: 'APPROVED',
+                adminLabel: 'Already Approved',
+              })
+            : false;
+        if (!ackOk && !editedOk && messageChatId) {
+          await sendFollowUp(
+            messageChatId,
+            `ℹ️ Renewal #${lockedCanonicalOrderId} has already been APPROVED.`,
+            messageId > 0 ? messageId : undefined
+          );
         }
         return;
       }
@@ -1970,20 +2161,28 @@ export const handleTelegramCallbackQuery = async (
           outcome: 'SKIPPED_ALREADY_REJECTED',
           timestamp,
         });
-        await answerTelegramCallbackQuery(
+        const ackOk = await safeAnswerCallback(
           callbackQueryId,
           `ℹ️ Renewal #${lockedCanonicalOrderId} has already been REJECTED.`,
           true
         );
-        if (messageChatId && messageId) {
-          await editTelegramRenewMessage({
-            chatId: messageChatId,
-            messageId,
-            originalText: originalMessageText,
-            renewRow,
-            finalStatus: 'REJECTED',
-            adminLabel: 'Already Rejected',
-          });
+        const editedOk =
+          messageChatId && messageId
+            ? await editRenewMsg({
+                chatId: messageChatId,
+                messageId,
+                originalText: originalMessageText,
+                renewRow,
+                finalStatus: 'REJECTED',
+                adminLabel: 'Already Rejected',
+              })
+            : false;
+        if (!ackOk && !editedOk && messageChatId) {
+          await sendFollowUp(
+            messageChatId,
+            `ℹ️ Renewal #${lockedCanonicalOrderId} has already been REJECTED.`,
+            messageId > 0 ? messageId : undefined
+          );
         }
         return;
       }
@@ -1991,31 +2190,41 @@ export const handleTelegramCallbackQuery = async (
       const adminDisplayLabel = `${fromUsername} (ID: ${fromUserId})`;
 
       if (actionVerb === 'APPROVE_RENEW') {
-        await answerCallback(
+        initialProcessingAckAttempted = true;
+        await safeAnswerCallback(
           callbackQueryId,
           `⏳ Approving renewal #${lockedCanonicalOrderId}...`,
           false
         );
-        callbackQueryAnswered = true;
 
         const executeRenewalApprovalFn =
           deps?.executeRenewalApprovalFn ||
           (await import('../controllers/renewController.js')).executeRenewalApproval;
         const result = await executeRenewalApprovalFn(renewRow.id, {
           adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+          dbClient,
         });
 
-        if (messageChatId && messageId) {
-          await editRenewMsg({
-            chatId: messageChatId,
-            messageId,
-            originalText: originalMessageText,
-            renewRow,
-            finalStatus: 'APPROVED',
-            adminLabel: `Telegram Admin ${adminDisplayLabel}`,
-            uuid: result?.uuid,
-            newExpiry: result?.newExpiryIso,
-          });
+        const editedOk =
+          messageChatId && messageId
+            ? await editRenewMsg({
+                chatId: messageChatId,
+                messageId,
+                originalText: originalMessageText,
+                renewRow,
+                finalStatus: 'APPROVED',
+                adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+                uuid: result?.uuid,
+                newExpiry: result?.newExpiryIso,
+              })
+            : false;
+
+        if (!editedOk && messageChatId) {
+          await sendFollowUp(
+            messageChatId,
+            `✅ Renewal #${lockedCanonicalOrderId} APPROVED by Telegram Admin ${adminDisplayLabel}${result?.uuid ? `\n🔑 VPN UUID: ${result.uuid}` : ''}`,
+            messageId > 0 ? messageId : undefined
+          );
         }
 
         logTelegramAdminAction({
@@ -2027,30 +2236,40 @@ export const handleTelegramCallbackQuery = async (
           timestamp,
         });
       } else {
-        await answerCallback(
+        initialProcessingAckAttempted = true;
+        await safeAnswerCallback(
           callbackQueryId,
           `⏳ Rejecting renewal #${lockedCanonicalOrderId}...`,
           false
         );
-        callbackQueryAnswered = true;
 
         const executeRenewalRejectionFn =
           deps?.executeRenewalRejectionFn ||
           (await import('../controllers/renewController.js')).executeRenewalRejection;
         await executeRenewalRejectionFn(renewRow.id, 'Rejected by Admin via Telegram', {
           adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+          dbClient,
         });
 
-        if (messageChatId && messageId) {
-          await editRenewMsg({
-            chatId: messageChatId,
-            messageId,
-            originalText: originalMessageText,
-            renewRow,
-            finalStatus: 'REJECTED',
-            adminLabel: `Telegram Admin ${adminDisplayLabel}`,
-            reason: 'Rejected by Admin via Telegram',
-          });
+        const editedOk =
+          messageChatId && messageId
+            ? await editRenewMsg({
+                chatId: messageChatId,
+                messageId,
+                originalText: originalMessageText,
+                renewRow,
+                finalStatus: 'REJECTED',
+                adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+                reason: 'Rejected by Admin via Telegram',
+              })
+            : false;
+
+        if (!editedOk && messageChatId) {
+          await sendFollowUp(
+            messageChatId,
+            `❌ Renewal #${lockedCanonicalOrderId} REJECTED by Telegram Admin ${adminDisplayLabel}`,
+            messageId > 0 ? messageId : undefined
+          );
         }
 
         logTelegramAdminAction({
@@ -2065,8 +2284,8 @@ export const handleTelegramCallbackQuery = async (
       return;
     }
 
-    // 3. Verify that the order exists in Supabase
-    const order = await fetchOrderFromSupabaseForTelegram(targetOrderId);
+    // 3. Verify that the order exists in Supabase using the verified database client
+    const order = await fetchOrderFromSupabaseForTelegram(targetOrderId, dbClient);
     if (!order) {
       logTelegramAdminAction({
         adminId: fromUserId,
@@ -2076,13 +2295,20 @@ export const handleTelegramCallbackQuery = async (
         outcome: 'ORDER_NOT_FOUND',
         timestamp,
       });
-      await answerTelegramCallbackQuery(
+      const ackOk = await safeAnswerCallback(
         callbackQueryId,
         `⚠️ Order "${targetOrderId}" no longer exists in the database.`,
         true
       );
+      if (!ackOk && messageChatId) {
+        await sendFollowUp(
+          messageChatId,
+          `⚠️ Order #${targetOrderId} no longer exists in the database.`,
+          messageId > 0 ? messageId : undefined
+        );
+      }
       if (messageChatId && messageId) {
-        await removeTelegramMessageInlineKeyboard(messageChatId, messageId);
+        await removeInlineKeyboard(messageChatId, messageId);
       }
       return;
     }
@@ -2096,7 +2322,7 @@ export const handleTelegramCallbackQuery = async (
         lockedCanonicalOrderId !== targetOrderId &&
         inFlightTelegramOrderActions.has(lockedCanonicalOrderId))
     ) {
-      await answerTelegramCallbackQuery(
+      await safeAnswerCallback(
         callbackQueryId,
         '⏳ This order is currently being processed. Please wait...',
         false
@@ -2114,7 +2340,7 @@ export const handleTelegramCallbackQuery = async (
     // Check if an active VPN configuration already exists for this order to prevent duplicate provisioning
     let existingVpnConfig: any = null;
     try {
-      const { data: cfgData } = await supabaseAdmin
+      const { data: cfgData } = await dbClient
         .from('vpn_configs')
         .select('id, uuid, vless_link, vless_url, status')
         .eq('order_id', order.id)
@@ -2144,21 +2370,29 @@ export const handleTelegramCallbackQuery = async (
         outcome: 'SKIPPED_ALREADY_APPROVED',
         timestamp,
       });
-      await answerTelegramCallbackQuery(
+      const ackOk = await safeAnswerCallback(
         callbackQueryId,
         `ℹ️ Order #${lockedCanonicalOrderId} has already been APPROVED.`,
         true
       );
-      if (messageChatId && messageId) {
-        await editTelegramOrderMessage({
-          chatId: messageChatId,
-          messageId,
-          originalText: originalMessageText,
-          order,
-          finalStatus: 'APPROVED',
-          adminLabel: 'Already Approved',
-          uuid: order.client_uuid || existingVpnConfig?.uuid,
-        });
+      const editedOk =
+        messageChatId && messageId
+          ? await editOrderMsg({
+              chatId: messageChatId,
+              messageId,
+              originalText: originalMessageText,
+              order,
+              finalStatus: 'APPROVED',
+              adminLabel: 'Already Approved',
+              uuid: order.client_uuid || existingVpnConfig?.uuid,
+            })
+          : false;
+      if (!ackOk && !editedOk && messageChatId) {
+        await sendFollowUp(
+          messageChatId,
+          `ℹ️ Order #${lockedCanonicalOrderId} has already been APPROVED.`,
+          messageId > 0 ? messageId : undefined
+        );
       }
       return;
     }
@@ -2180,20 +2414,28 @@ export const handleTelegramCallbackQuery = async (
         outcome: `SKIPPED_ALREADY_${label}`,
         timestamp,
       });
-      await answerTelegramCallbackQuery(
+      const ackOk = await safeAnswerCallback(
         callbackQueryId,
         `ℹ️ Order #${lockedCanonicalOrderId} has already been ${label}.`,
         true
       );
-      if (messageChatId && messageId) {
-        await editTelegramOrderMessage({
-          chatId: messageChatId,
-          messageId,
-          originalText: originalMessageText,
-          order,
-          finalStatus: 'REJECTED',
-          adminLabel: `Already ${label}`,
-        });
+      const editedOk =
+        messageChatId && messageId
+          ? await editOrderMsg({
+              chatId: messageChatId,
+              messageId,
+              originalText: originalMessageText,
+              order,
+              finalStatus: 'REJECTED',
+              adminLabel: `Already ${label}`,
+            })
+          : false;
+      if (!ackOk && !editedOk && messageChatId) {
+        await sendFollowUp(
+          messageChatId,
+          `ℹ️ Order #${lockedCanonicalOrderId} has already been ${label}.`,
+          messageId > 0 ? messageId : undefined
+        );
       }
       return;
     }
@@ -2203,18 +2445,19 @@ export const handleTelegramCallbackQuery = async (
     // 5. Execute Approve Order or Reject Order using existing backend workflow
     if (actionVerb === 'APPROVE_ORDER') {
       // Answer callback query promptly so Telegram button stops spinning during 3X-UI provisioning
-      await answerCallback(
+      initialProcessingAckAttempted = true;
+      await safeAnswerCallback(
         callbackQueryId,
         `⏳ Approving order #${lockedCanonicalOrderId} & provisioning VPN...`,
         false
       );
-      callbackQueryAnswered = true;
 
       const executeOrderApprovalFn =
         deps?.executeOrderApprovalFn ||
         (await import('../controllers/adminController.js')).executeOrderApproval;
       const result = await executeOrderApprovalFn(order.id, undefined, {
         adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+        dbClient,
       });
 
       if (result?.deduplicated) {
@@ -2226,19 +2469,35 @@ export const handleTelegramCallbackQuery = async (
           outcome: 'DEDUPLICATED_IN_PROGRESS',
           timestamp,
         });
+        if (messageChatId) {
+          await sendFollowUp(
+            messageChatId,
+            `⏳ Order #${lockedCanonicalOrderId} approval is already in progress. Please check the admin panel or wait for the status update.`,
+            messageId > 0 ? messageId : undefined
+          );
+        }
         return;
       }
 
-      if (messageChatId && messageId) {
-        await editOrderMsg({
-          chatId: messageChatId,
-          messageId,
-          originalText: originalMessageText,
-          order,
-          finalStatus: 'APPROVED',
-          adminLabel: `Telegram Admin ${adminDisplayLabel}`,
-          uuid: result?.uuid || order.client_uuid,
-        });
+      const editedOk =
+        messageChatId && messageId
+          ? await editOrderMsg({
+              chatId: messageChatId,
+              messageId,
+              originalText: originalMessageText,
+              order,
+              finalStatus: 'APPROVED',
+              adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+              uuid: result?.uuid || order.client_uuid,
+            })
+          : false;
+
+      if (!editedOk && messageChatId) {
+        await sendFollowUp(
+          messageChatId,
+          `✅ Order #${lockedCanonicalOrderId} APPROVED by Telegram Admin ${adminDisplayLabel}${result?.uuid || order.client_uuid ? `\n🔑 VPN UUID: ${result?.uuid || order.client_uuid}` : ''}`,
+          messageId > 0 ? messageId : undefined
+        );
       }
 
       logTelegramAdminAction({
@@ -2250,31 +2509,41 @@ export const handleTelegramCallbackQuery = async (
         timestamp,
       });
     } else {
-      // REJECT_ORDER
+      // REJECT_ORDER — acknowledge promptly BEFORE potentially slow 3X-UI revocation & read-back verification
+      initialProcessingAckAttempted = true;
+      await safeAnswerCallback(
+        callbackQueryId,
+        `⏳ Rejecting order #${lockedCanonicalOrderId}...`,
+        false
+      );
+
       const executeOrderRejectionFn =
         deps?.executeOrderRejectionFn ||
         (await import('../controllers/adminController.js')).executeOrderRejection;
       await executeOrderRejectionFn(order.id, 'Rejected by Admin via Telegram', {
         adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+        dbClient,
       });
 
-      await answerCallback(
-        callbackQueryId,
-        `❌ Order #${lockedCanonicalOrderId} has been REJECTED.`,
-        false
-      );
-      callbackQueryAnswered = true;
+      const editedOk =
+        messageChatId && messageId
+          ? await editOrderMsg({
+              chatId: messageChatId,
+              messageId,
+              originalText: originalMessageText,
+              order,
+              finalStatus: 'REJECTED',
+              adminLabel: `Telegram Admin ${adminDisplayLabel}`,
+              reason: 'Rejected by Admin via Telegram',
+            })
+          : false;
 
-      if (messageChatId && messageId) {
-        await editOrderMsg({
-          chatId: messageChatId,
-          messageId,
-          originalText: originalMessageText,
-          order,
-          finalStatus: 'REJECTED',
-          adminLabel: `Telegram Admin ${adminDisplayLabel}`,
-          reason: 'Rejected by Admin via Telegram',
-        });
+      if (!editedOk && messageChatId) {
+        await sendFollowUp(
+          messageChatId,
+          `❌ Order #${lockedCanonicalOrderId} REJECTED by Telegram Admin ${adminDisplayLabel}`,
+          messageId > 0 ? messageId : undefined
+        );
       }
 
       logTelegramAdminAction({
@@ -2298,22 +2567,28 @@ export const handleTelegramCallbackQuery = async (
       timestamp,
     });
 
-    if (!callbackQueryAnswered) {
-      await answerCallback(
+    const actionTitle =
+      actionVerb === 'APPROVE_RENEW'
+        ? 'Renewal Approval'
+        : actionVerb === 'REJECT_RENEW'
+        ? 'Renewal Rejection'
+        : actionVerb === 'APPROVE_ORDER'
+        ? 'Order Approval'
+        : 'Order Rejection';
+    const targetRef = lockedCanonicalOrderId || targetOrderId;
+
+    let errorDeliveredViaCallback = false;
+    if (!initialProcessingAckAttempted) {
+      errorDeliveredViaCallback = await safeAnswerCallback(
         callbackQueryId,
         `⚠️ Action failed: ${safeErrorMessage}`,
         true
       );
-    } else if (messageChatId) {
-      const actionTitle =
-        actionVerb === 'APPROVE_RENEW'
-          ? 'Renewal Approval'
-          : actionVerb === 'REJECT_RENEW'
-          ? 'Renewal Rejection'
-          : actionVerb === 'APPROVE_ORDER'
-          ? 'Order Approval'
-          : 'Order Rejection';
-      const targetRef = lockedCanonicalOrderId || targetOrderId;
+    }
+
+    // If callback was already answered with a processing indicator OR the callback ack failed/expired,
+    // send a clear sanitized follow-up error reply so failure feedback is never silently suppressed.
+    if (!errorDeliveredViaCallback && messageChatId) {
       await sendFollowUp(
         messageChatId,
         `⚠️ ${actionTitle} Failed (#${targetRef})\nReason: ${safeErrorMessage}`,
@@ -2327,15 +2602,20 @@ export const handleTelegramCallbackQuery = async (
   }
 };
 
-export const handleTelegramUpdate = async (update: any): Promise<void> => {
+export const handleTelegramUpdate = async (
+  update: any,
+  deps?: HandleTelegramCallbackQueryDeps
+): Promise<void> => {
   if (!update || typeof update !== 'object') return;
   if (update.callback_query) {
-    await handleTelegramCallbackQuery(update.callback_query);
+    await handleTelegramCallbackQuery(update.callback_query, deps);
   }
 };
 
 let telegramPollingInitialized = false;
 let lastTelegramUpdateOffset = 0;
+let lastTelegram409LogAt = 0;
+let lastTelegramPollErrorLogAt = 0;
 
 /**
  * Starts a resilient background polling worker for Telegram callback_query events
@@ -2360,15 +2640,58 @@ export const startTelegramBotPolling = async (): Promise<void> => {
     });
     if (infoRes.ok) {
       const infoJson: any = await infoRes.json().catch(() => null);
-      const activeWebhookUrl = String(infoJson?.result?.url || '').trim();
-      if (activeWebhookUrl && process.env.TELEGRAM_USE_POLLING !== 'true') {
-        console.log(
-          '[TelegramService] Active Telegram webhook detected. Callback queries will be handled via /api/telegram/webhook.'
+      const webhookResult = infoJson?.result || {};
+      const activeWebhookUrl = String(webhookResult.url || '').trim();
+      if (activeWebhookUrl) {
+        const safeTarget = sanitizeWebhookUrlForLog(activeWebhookUrl);
+        const pendingUpdates = Number(webhookResult.pending_update_count ?? 0);
+        const allowedUpdatesList = Array.isArray(webhookResult.allowed_updates)
+          ? webhookResult.allowed_updates.map((u: any) => String(u))
+          : null;
+        const allowedUpdatesLabel =
+          allowedUpdatesList && allowedUpdatesList.length > 0
+            ? allowedUpdatesList.join(',')
+            : 'default';
+        const lastError = webhookResult.last_error_message
+          ? sanitizeTelegramErrorMessage({ message: webhookResult.last_error_message })
+          : 'none';
+        const webhookSecretConfigured = Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || '').trim());
+
+        if (process.env.TELEGRAM_USE_POLLING !== 'true') {
+          console.log(
+            `[TelegramService] Active Telegram webhook detected (target=${safeTarget}, pending_updates=${pendingUpdates}, allowed_updates=${allowedUpdatesLabel}, webhook_secret_configured=${webhookSecretConfigured}, last_error=${lastError}). Callback queries will be handled via /api/telegram/webhook.`
+          );
+          if (!webhookSecretConfigured) {
+            console.warn(
+              '[TelegramService] Active Telegram webhook detected, but TELEGRAM_WEBHOOK_SECRET is not configured. Inbound /api/telegram/webhook requests will be rejected until TELEGRAM_WEBHOOK_SECRET is configured.'
+            );
+          }
+          if (
+            allowedUpdatesList &&
+            allowedUpdatesList.length > 0 &&
+            !allowedUpdatesList.includes('callback_query')
+          ) {
+            console.warn(
+              '[TelegramService] Active Telegram webhook allowed_updates omits callback_query; inline button clicks will not be delivered until webhook configuration includes callback_query.'
+            );
+          }
+          return;
+        }
+
+        console.warn(
+          `[TelegramService] TELEGRAM_USE_POLLING=true while an active Telegram webhook is still registered (target=${safeTarget}, pending_updates=${pendingUpdates}). Telegram getUpdates will receive HTTP 409 Conflict until the webhook is manually cleared.`
         );
-        return;
       }
+    } else {
+      console.warn(
+        `[TelegramService] getWebhookInfo returned HTTP ${infoRes.status} during startup check.`
+      );
     }
-  } catch {
+  } catch (infoErr: any) {
+    console.warn(
+      '[TelegramService] getWebhookInfo check failed during startup:',
+      sanitizeTelegramErrorMessage(infoErr)
+    );
     // Proceed with polling loop
   }
 
@@ -2409,8 +2732,27 @@ export const startTelegramBotPolling = async (): Promise<void> => {
         return;
       } else if (response.status === 409) {
         // Conflict: webhook is active or another instance is polling
+        const now = Date.now();
+        if (now - lastTelegram409LogAt >= 60000) {
+          lastTelegram409LogAt = now;
+          const errJson: any = await response.json().catch(() => null);
+          const conflictReason = sanitizeTelegramErrorMessage({
+            message: errJson?.description || 'Conflict: active webhook or duplicate polling instance',
+          });
+          console.warn(
+            `[TelegramService] Telegram getUpdates HTTP 409 Conflict (${conflictReason}). Retrying in 15s.`
+          );
+        }
         setTimeout(pollNextUpdates, 15000);
         return;
+      } else {
+        const now = Date.now();
+        if (now - lastTelegramPollErrorLogAt >= 60000) {
+          lastTelegramPollErrorLogAt = now;
+          console.warn(
+            `[TelegramService] Telegram getUpdates returned HTTP ${response.status}. Retrying in 3s.`
+          );
+        }
       }
     } catch {
       // Transient network timeout or abort
