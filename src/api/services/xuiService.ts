@@ -3,7 +3,22 @@ import { supabase, supabaseAdmin, getSupabaseClient, isServiceRoleClientAvailabl
 import { sendOrderApprovedNotification } from './telegramService.js';
 import { createCustomerNotification, runScheduledExpiryEmailCheck } from './notificationService.js';
 import { sendPaymentApprovedEmail, sendOrderCompletedEmail, sendTrialApprovedEmail, sendVpnExpiredEmail } from './emailService.js';
-import { findCanonicalPackage } from './discountService.js';
+import {
+  findCanonicalPackage,
+  MAX_FINITE_QUOTA_GB,
+  isSupportedOrderDurationMonths,
+  parseSupportedOrderDurationMonths,
+  BYTES_PER_GB as DISCOUNT_BYTES_PER_GB,
+} from './discountService.js';
+import {
+  verifyOrderVerificationSignature,
+  hasModernOrServerReservedOrderFields,
+  hasServerReservedRenewalKeys,
+  hasUntrustedOrExplicitTrialIndicators,
+  verifyAuthoritativeTrialOrder,
+  parseExactMoneyMinorUnits,
+  parseStrictSafeInt,
+} from './orderIntegrityService.js';
 
 import crypto from 'crypto';
 
@@ -1867,8 +1882,19 @@ export const addCalendarMonths = (baseTimeMs: number, durationMonths: number): n
   return result.getTime();
 };
 
-export type CanonicalRenewalPlanId = 'sim_100' | 'sim_unlimited' | 'router_unlimited';
-export type CanonicalRenewalPackageType = 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited';
+export type CanonicalRenewalPlanId =
+  | 'sim_50'
+  | 'sim_100'
+  | 'sim_200'
+  | 'sim_unlimited'
+  | 'router_unlimited';
+export type CanonicalRenewalPackageType =
+  | 'SIM 50GB'
+  | 'SIM 100GB'
+  | 'SIM 200GB'
+  | 'SIM Unlimited'
+  | 'Router Unlimited'
+  | string;
 
 export interface ParsedExplicitQuotaSignal {
   kind: 'finite' | 'unlimited' | 'ambiguous' | 'none';
@@ -1883,6 +1909,12 @@ export interface ResolveAuthoritativeRenewalQuotaParams {
   vpnConfig?: any;
   parentOrder?: any;
   liveClientTotalBytes?: number | null;
+  allowedFiniteMonthlyGbs?: number[];
+  tierQuotas?: {
+    sim50Gb?: number;
+    sim100Gb?: number;
+    sim200Gb?: number;
+  };
 }
 
 export interface AuthoritativeRenewalQuotaResult {
@@ -1902,6 +1934,70 @@ export interface AuthoritativeRenewalQuotaResult {
  * Strips secrets, tokens, URLs, credentials, and verbose upstream/stack details before
  * persisting a blocked reason into `renew_requests.notes` or returning diagnostics.
  */
+export function countAffectedDbRows(rows: unknown): number {
+  if (Array.isArray(rows)) return rows.length;
+  if (rows && typeof rows === 'object') return 1;
+  return 0;
+}
+
+export function normalizeAuthoritativeExpiryMs(
+  rawExpiry: unknown,
+  options?: { allowZero?: boolean; context?: string }
+): number {
+  const ctx = options?.context || 'expiry timestamp';
+  const allowZero = options?.allowZero === true;
+  const maxReasonableMs = 8_640_000_000_000_000;
+
+  const makeInvalidErr = (detail: string): any => {
+    const err: any = new Error(`Invalid ${ctx}: ${detail}`);
+    err.statusCode = 400;
+    err.code = 'INVALID_EXPIRY_TIMESTAMP';
+    err.beforeExternalWrite = true;
+    err.xuiUncertain = false;
+    return err;
+  };
+
+  if (rawExpiry === undefined || rawExpiry === null || typeof rawExpiry === 'boolean') {
+    throw makeInvalidErr(`missing or non-timestamp value (${String(rawExpiry)})`);
+  }
+
+  let numericMs: number;
+  if (typeof rawExpiry === 'number') {
+    numericMs = rawExpiry;
+  } else if (typeof rawExpiry === 'string') {
+    const trimmed = rawExpiry.trim();
+    if (!trimmed) {
+      throw makeInvalidErr('empty string');
+    }
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      numericMs = Number(trimmed);
+    } else if (/[-T/:]/.test(trimmed)) {
+      const parsedMs = Date.parse(trimmed);
+      if (!Number.isFinite(parsedMs)) {
+        throw makeInvalidErr(`malformed date string "${trimmed}"`);
+      }
+      numericMs = parsedMs;
+    } else {
+      throw makeInvalidErr(`malformed timestamp string "${trimmed}"`);
+    }
+  } else {
+    throw makeInvalidErr(`unsupported type "${typeof rawExpiry}"`);
+  }
+
+  if (!Number.isFinite(numericMs)) {
+    throw makeInvalidErr(`non-finite value (${String(rawExpiry)})`);
+  }
+
+  const normalized = Math.trunc(numericMs);
+  if (normalized < 0 || normalized > maxReasonableMs) {
+    throw makeInvalidErr(`out-of-range timestamp (${String(rawExpiry)})`);
+  }
+  if (normalized === 0 && !allowZero) {
+    throw makeInvalidErr('unexpected zero expiry timestamp');
+  }
+  return normalized;
+}
+
 export function sanitizeAutoRenewalBlockedReason(reason?: string | null): string | null {
   if (reason === undefined || reason === null) return null;
   const raw = String(reason).trim();
@@ -1929,10 +2025,13 @@ export function sanitizeAutoRenewalBlockedReason(reason?: string | null): string
 
 /**
  * Strictly parses an explicit quota signal from a structured field or plan label.
- * NEVER matches a bare number like "100" without "GB" or "sim_100"/"sim 100", and
- * NEVER interprets missing or unknown text as Unlimited.
+ * NEVER matches a bare number like "100" without "GB" or "sim_50"/"sim_100"/"sim_200", and
+ * NEVER interprets missing, zero, negative, or unknown text as Unlimited.
  */
-export function parseExplicitRenewalQuotaSignal(rawValue: unknown): ParsedExplicitQuotaSignal {
+export function parseExplicitRenewalQuotaSignal(
+  rawValue: unknown,
+  tierQuotas?: { sim50Gb?: number; sim100Gb?: number; sim200Gb?: number }
+): ParsedExplicitQuotaSignal {
   if (rawValue === undefined || rawValue === null) {
     return { kind: 'none' };
   }
@@ -1941,22 +2040,69 @@ export function parseExplicitRenewalQuotaSignal(rawValue: unknown): ParsedExplic
     return { kind: 'none' };
   }
 
+  // Reject explicit zero or negative GB indicators as ambiguous/invalid (never Unlimited)
+  if (/(?:^|[\s(])-\d+\s*gb\b/i.test(normalized) || /\b0+\s*gb\b/i.test(normalized)) {
+    return { kind: 'ambiguous' };
+  }
+
   const hasUnlimited =
     normalized === 'sim_unlimited' ||
+    normalized === 'simunlimited' ||
     normalized === 'router_unlimited' ||
+    normalized === 'routerunlimited' ||
     /\b(?:unlimited|unlimit|sim_unlimited|router_unlimited)\b/i.test(normalized);
 
-  const hasSim100 =
+  const hasSim50Token =
+    normalized === 'sim_50' ||
+    normalized === 'sim50' ||
+    /\bsim[\s_-]?50\b(?!\s*gb)/i.test(normalized);
+  const hasSim100Token =
     normalized === 'sim_100' ||
-    /\bsim[\s_-]?100\b/i.test(normalized);
+    normalized === 'sim100' ||
+    /\bsim[\s_-]?100\b(?!\s*gb)/i.test(normalized);
+  const hasSim200Token =
+    normalized === 'sim_200' ||
+    normalized === 'sim200' ||
+    /\bsim[\s_-]?200\b(?!\s*gb)/i.test(normalized);
 
-  const gbMatches = Array.from(normalized.matchAll(/\b(\d{1,5})\s*gb\b/gi))
-    .map((m) => parseInt(m[1], 10))
-    .filter((n) => Number.isFinite(n) && n > 0 && n <= 10000);
+  const matchedTierTokens = [
+    hasSim50Token ? 'sim_50' : null,
+    hasSim100Token ? 'sim_100' : null,
+    hasSim200Token ? 'sim_200' : null,
+  ].filter(Boolean);
 
-  const distinctGbValues = new Set<number>(gbMatches);
-  if (hasSim100) {
-    distinctGbValues.add(100);
+  if (matchedTierTokens.length > 1) {
+    return { kind: 'ambiguous' };
+  }
+
+  const rawGbMatches = Array.from(normalized.matchAll(/\b(\d{1,5})\s*gb\b/gi)).map((m) =>
+    parseInt(m[1], 10)
+  );
+  if (rawGbMatches.some((n) => !Number.isFinite(n) || n <= 0 || n > 10000)) {
+    return { kind: 'ambiguous' };
+  }
+
+  const distinctGbValues = new Set<number>(rawGbMatches);
+  if (distinctGbValues.size === 0 && matchedTierTokens.length === 1) {
+    if (hasSim50Token) {
+      distinctGbValues.add(
+        tierQuotas?.sim50Gb && Number.isFinite(tierQuotas.sim50Gb) && tierQuotas.sim50Gb > 0
+          ? Math.round(tierQuotas.sim50Gb)
+          : 50
+      );
+    } else if (hasSim200Token) {
+      distinctGbValues.add(
+        tierQuotas?.sim200Gb && Number.isFinite(tierQuotas.sim200Gb) && tierQuotas.sim200Gb > 0
+          ? Math.round(tierQuotas.sim200Gb)
+          : 200
+      );
+    } else if (hasSim100Token) {
+      distinctGbValues.add(
+        tierQuotas?.sim100Gb && Number.isFinite(tierQuotas.sim100Gb) && tierQuotas.sim100Gb > 0
+          ? Math.round(tierQuotas.sim100Gb)
+          : 100
+      );
+    }
   }
   const hasFinite = distinctGbValues.size > 0;
 
@@ -1978,9 +2124,11 @@ export function parseExplicitRenewalQuotaSignal(rawValue: unknown): ParsedExplic
 
 function normalizeCanonicalRenewalPlanId(raw: unknown): CanonicalRenewalPlanId | null {
   const val = String(raw || '').trim().toLowerCase();
-  if (val === 'sim_100' || val === 'sim_unlimited' || val === 'router_unlimited') {
-    return val;
-  }
+  if (val === 'sim_50' || val === 'sim50') return 'sim_50';
+  if (val === 'sim_100' || val === 'sim100') return 'sim_100';
+  if (val === 'sim_200' || val === 'sim200') return 'sim_200';
+  if (val === 'sim_unlimited' || val === 'simunlimited') return 'sim_unlimited';
+  if (val === 'router_unlimited' || val === 'routerunlimited') return 'router_unlimited';
   return null;
 }
 
@@ -2023,6 +2171,628 @@ export function parseVerifiedLiveTotalBytes(rawValue: unknown): { valid: boolean
   return { valid: false, totalBytes: -1 };
 }
 
+export interface ResolveAuthoritativeOrderProvisioningQuotaParams {
+  order?: any;
+  extra: Record<string, any>;
+  packageName: string;
+  durationMonths: number;
+  isTrialOrder?: boolean;
+  templateTrafficProfileName?: string | null;
+  templateDefaultDataLimitGb?: number | null;
+  requireSignatureForVerified?: boolean;
+}
+
+export interface AuthoritativeOrderProvisioningQuotaResult {
+  quotaMode: 'finite' | 'unlimited';
+  monthlyQuotaGb: number | null;
+  totalBytes: number;
+  planId: CanonicalRenewalPlanId | null;
+}
+
+const LEGACY_TEMPLATE_MAX_FINITE_QUOTA_GB = 100000;
+
+export function resolveAuthoritativeOrderProvisioningQuota(
+  params: ResolveAuthoritativeOrderProvisioningQuotaParams
+): AuthoritativeOrderProvisioningQuotaResult {
+  const extra = params.extra && typeof params.extra === 'object' ? params.extra : {};
+  const packageName = String(params.packageName || '').trim();
+  const BYTES_PER_GB = DISCOUNT_BYTES_PER_GB;
+
+  const failClosed = (code: string, message: string, status = 409): never => {
+    const err: any = new Error(message);
+    err.status = status;
+    err.statusCode = status;
+    err.code = code;
+    err.beforeExternalWrite = true;
+    err.xuiUncertain = false;
+    throw err;
+  };
+
+  if (extra.manual_billing_only === true) {
+    failClosed(
+      'MANUAL_BILLING_ORDER_NOT_PROVISIONABLE',
+      'Manual billing payments cannot be provisioned as VPN packages.',
+      400
+    );
+  }
+
+  const hasTrialClaim =
+    Boolean(params.isTrialOrder) ||
+    hasUntrustedOrExplicitTrialIndicators({ order: params.order, extra });
+
+  if (hasTrialClaim) {
+    try {
+      verifyAuthoritativeTrialOrder({
+        entityType: 'order',
+        order: params.order,
+        extra,
+      });
+    } catch (trialErr: any) {
+      failClosed(
+        trialErr?.code || 'UNVERIFIED_TRIAL_ORDER_SIGNATURE',
+        trialErr?.message || 'Free trial order lacks valid server-generated trial authorization.',
+        trialErr?.statusCode || 403
+      );
+    }
+    return {
+      quotaMode: 'finite',
+      monthlyQuotaGb: 1,
+      totalBytes: 1 * BYTES_PER_GB,
+      planId: null,
+    };
+  }
+
+  let safeMonths = 1;
+  try {
+    safeMonths = parseStrictSafeInt(
+      params.durationMonths ?? 1,
+      'durationMonths',
+      { min: 1, max: 120, errorCode: 'INVALID_ORDER_DURATION' }
+    )!;
+  } catch (durErr: any) {
+    failClosed(
+      durErr?.code || 'INVALID_ORDER_DURATION',
+      durErr?.message || `Invalid subscription duration (${String(params.durationMonths)}).`,
+      400
+    );
+  }
+
+  if (
+    params.order &&
+    params.order.amount !== undefined &&
+    params.order.amount !== null &&
+    params.order.amount !== ''
+  ) {
+    try {
+      parseExactMoneyMinorUnits(params.order.amount, 'amount', {
+        minMinor: 1,
+        maxMinor: 50_000_000,
+      });
+    } catch (moneyErr: any) {
+      failClosed(
+        moneyErr?.code || 'INVALID_MONETARY_AMOUNT',
+        moneyErr?.message || 'Invalid order payment amount.',
+        400
+      );
+    }
+  }
+
+  // Enforce cryptographic HMAC verification whenever a signature is present, or when an order carries server-verified / modern checkout metadata
+  const hasSigMetadata =
+    extra.server_verification_sig !== undefined ||
+    extra.server_sig_v !== undefined ||
+    extra.server_sig_scope !== undefined;
+  if (hasSigMetadata) {
+    const sigCheck = verifyOrderVerificationSignature({
+      entityType: 'order',
+      order: params.order,
+      extra,
+    });
+    if (!sigCheck.valid) {
+      failClosed(
+        'TAMPERED_ORDER_SIGNATURE',
+        `Order verification signature is invalid (${sigCheck.reason || 'SIGNATURE_MISMATCH'}). Refusing to provision.`,
+        403
+      );
+    }
+  } else if (
+    (params.requireSignatureForVerified || params.order !== undefined) &&
+    (extra.quota_verified_by_server === true || hasModernOrServerReservedOrderFields(extra))
+  ) {
+    failClosed(
+      'UNVERIFIED_ORDER_QUOTA_SIGNATURE',
+      'Order carries server-reserved or modern checkout quota metadata without a valid cryptographic signature. Refusing to provision.',
+      403
+    );
+  }
+
+  const toSafeFiniteBytes = (monthlyGb: number, maxGbCap: number = MAX_FINITE_QUOTA_GB): number => {
+    if (
+      typeof monthlyGb !== 'number' ||
+      !Number.isFinite(monthlyGb) ||
+      !Number.isSafeInteger(monthlyGb) ||
+      monthlyGb < 1 ||
+      monthlyGb > maxGbCap
+    ) {
+      return failClosed(
+        'INVALID_QUOTA_METADATA',
+        `Invalid finite monthly quota "${monthlyGb}" on order. Finite packages must be an integer between 1 GB and ${maxGbCap} GB.`
+      );
+    }
+    const totalBytes = monthlyGb * safeMonths * BYTES_PER_GB;
+    if (!Number.isFinite(totalBytes) || !Number.isSafeInteger(totalBytes) || totalBytes <= 0) {
+      return failClosed(
+        'INVALID_QUOTA_METADATA',
+        `Quota byte conversion overflow for monthlyGb=${monthlyGb}, durationMonths=${safeMonths}.`
+      );
+    }
+    return totalBytes;
+  };
+
+  // 1. Authoritative server-frozen order metadata (verified checkout path)
+  if (extra.quota_verified_by_server === true) {
+    if (!isSupportedOrderDurationMonths(safeMonths)) {
+      failClosed(
+        'INVALID_ORDER_DURATION',
+        `Unsupported subscription duration (${String(params.durationMonths)} months). Supported durations are 1, 2, 3, 4, 6, and 12 months.`
+      );
+    }
+
+    // Validate duration_months / durationMonths / duration mutual consistency
+    if (
+      extra.duration_months !== undefined &&
+      extra.duration_months !== null &&
+      extra.duration_months !== ''
+    ) {
+      const dm =
+        typeof extra.duration_months === 'boolean' ? NaN : Number(extra.duration_months);
+      if (!isSupportedOrderDurationMonths(dm) || dm !== safeMonths) {
+        failClosed(
+          'CONFLICTING_DURATION_METADATA',
+          `Conflicting duration_months (${String(extra.duration_months)}) vs expected ${safeMonths} month(s). Refusing to provision.`
+        );
+      }
+    }
+    if (
+      extra.durationMonths !== undefined &&
+      extra.durationMonths !== null &&
+      extra.durationMonths !== ''
+    ) {
+      const dm2 =
+        typeof extra.durationMonths === 'boolean' ? NaN : Number(extra.durationMonths);
+      if (!isSupportedOrderDurationMonths(dm2) || dm2 !== safeMonths) {
+        failClosed(
+          'CONFLICTING_DURATION_METADATA',
+          `Conflicting durationMonths (${String(extra.durationMonths)}) vs expected ${safeMonths} month(s). Refusing to provision.`
+        );
+      }
+    }
+    if (extra.duration !== undefined && extra.duration !== null && String(extra.duration).trim() !== '') {
+      let parsedDurMonths: number;
+      try {
+        parsedDurMonths = parseSupportedOrderDurationMonths(
+          extra.duration,
+          extra.duration_months ?? extra.durationMonths
+        );
+      } catch (durErr: any) {
+        failClosed(
+          durErr?.code || 'INVALID_ORDER_DURATION',
+          durErr?.message || 'Invalid duration metadata on order.'
+        );
+        return undefined as never;
+      }
+      if (parsedDurMonths !== safeMonths) {
+        failClosed(
+          'CONFLICTING_DURATION_METADATA',
+          `Conflicting duration "${String(extra.duration)}" (${parsedDurMonths} months) vs expected ${safeMonths} month(s). Refusing to provision.`
+        );
+      }
+    }
+
+    // Strictly require canonical verified_plan_id; NEVER infer Unlimited or finite tiers from booleans when missing
+    const verifiedPlanId = normalizeCanonicalRenewalPlanId(extra.verified_plan_id);
+    if (!verifiedPlanId) {
+      return failClosed(
+        'UNVERIFIED_ORDER_QUOTA_METADATA',
+        'Verified order is missing canonical verified_plan_id. Refusing to provision.'
+      );
+    }
+
+    // Verify co-located tier identifiers do not contradict verified_plan_id
+    for (const [fieldName, rawVal] of [
+      ['selected_plan_id', extra.selected_plan_id],
+      ['planId', extra.planId],
+      ['plan_id', extra.plan_id],
+      ['tierId', extra.tierId],
+      ['tier_id', extra.tier_id],
+    ] as const) {
+      if (rawVal !== undefined && rawVal !== null && String(rawVal).trim() !== '') {
+        const normCol = normalizeCanonicalRenewalPlanId(rawVal);
+        if (!normCol || normCol !== verifiedPlanId) {
+          failClosed(
+            'CONFLICTING_QUOTA_METADATA',
+            `Order ${fieldName} ("${String(rawVal)}") conflicts with verified_plan_id ("${verifiedPlanId}"). Refusing to provision.`
+          );
+        }
+      }
+    }
+
+    const expectedTierKeyMap: Record<CanonicalRenewalPlanId, string> = {
+      sim_50: 'sim50',
+      sim_100: 'sim100',
+      sim_200: 'sim200',
+      sim_unlimited: 'simUnlimited',
+      router_unlimited: 'routerUnlimited',
+    };
+    if (extra.tier_key !== undefined && extra.tier_key !== null && String(extra.tier_key).trim() !== '') {
+      if (String(extra.tier_key).trim() !== expectedTierKeyMap[verifiedPlanId]) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          `Order tier_key ("${String(extra.tier_key)}") conflicts with verified_plan_id ("${verifiedPlanId}").`
+        );
+      }
+    }
+
+    // Validate category consistency (SIM vs ROUTER)
+    const canonicalPkg =
+      findCanonicalPackage(extra.package_id || extra.packageId) ||
+      findCanonicalPackage(packageName);
+    const rawExplicitCat = String(extra.category || '').trim().toUpperCase();
+    if (rawExplicitCat && rawExplicitCat !== 'SIM' && rawExplicitCat !== 'ROUTER') {
+      failClosed(
+        'CONFLICTING_PACKAGE_CATEGORY_METADATA',
+        `Invalid package category "${String(extra.category)}" on verified order.`
+      );
+    }
+    const planCategory: 'SIM' | 'ROUTER' = verifiedPlanId === 'router_unlimited' ? 'ROUTER' : 'SIM';
+    if (rawExplicitCat && rawExplicitCat !== planCategory) {
+      failClosed(
+        'CONFLICTING_PACKAGE_CATEGORY_METADATA',
+        `Order category "${rawExplicitCat}" conflicts with verified_plan_id "${verifiedPlanId}".`
+      );
+    }
+    if (canonicalPkg && canonicalPkg.category !== planCategory) {
+      failClosed(
+        'CONFLICTING_PACKAGE_CATEGORY_METADATA',
+        `Order package "${canonicalPkg.name}" (${canonicalPkg.category}) conflicts with verified_plan_id "${verifiedPlanId}".`
+      );
+    }
+
+    const verifiedQuotaMode = String(extra.quota_mode || '').trim().toLowerCase();
+    const rawMonthlyGb = extra.monthly_quota_gb;
+
+    const packageSignals = [
+      extra.packageType,
+      extra.package_type,
+      extra.type,
+      extra.data_limit,
+      extra.dataLimit,
+      extra.traffic,
+      extra.plan,
+      packageName,
+    ];
+    let hasExplicitFiniteInText = false;
+    let hasExplicitUnlimitedInText = false;
+    const explicitFiniteSignalGbs = new Set<number>();
+    for (const sig of packageSignals) {
+      const parsed = parseExplicitRenewalQuotaSignal(sig);
+      if (parsed.kind === 'ambiguous') {
+        failClosed(
+          'AMBIGUOUS_QUOTA_METADATA',
+          `Order contains ambiguous quota metadata (${String(sig || '')}). Refusing to provision.`
+        );
+      }
+      if (parsed.kind === 'finite') {
+        hasExplicitFiniteInText = true;
+        if (typeof parsed.monthlyGb === 'number') {
+          explicitFiniteSignalGbs.add(parsed.monthlyGb);
+        }
+      }
+      if (parsed.kind === 'unlimited') hasExplicitUnlimitedInText = true;
+    }
+
+    if (hasExplicitFiniteInText && hasExplicitUnlimitedInText) {
+      failClosed(
+        'CONFLICTING_QUOTA_METADATA',
+        'Order contains both finite GB and Unlimited quota labels. Refusing to provision.'
+      );
+    }
+    if (explicitFiniteSignalGbs.size > 1) {
+      failClosed(
+        'CONFLICTING_QUOTA_METADATA',
+        `Order contains conflicting finite GB labels (${Array.from(explicitFiniteSignalGbs).join('GB vs ')}GB). Refusing to provision.`
+      );
+    }
+
+    const isUnlimitedPlan =
+      verifiedPlanId === 'sim_unlimited' || verifiedPlanId === 'router_unlimited';
+
+    if (isUnlimitedPlan) {
+      if (
+        (verifiedQuotaMode && verifiedQuotaMode !== 'unlimited') ||
+        extra.is_unlimited === false ||
+        hasExplicitFiniteInText
+      ) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          'Order claims Unlimited plan ID but carries finite quota metadata.'
+        );
+      }
+      if (
+        rawMonthlyGb !== null &&
+        rawMonthlyGb !== undefined &&
+        rawMonthlyGb !== '' &&
+        (typeof rawMonthlyGb === 'boolean' || !Number.isFinite(Number(rawMonthlyGb)) || Number(rawMonthlyGb) !== 0)
+      ) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          'Unlimited order cannot carry a non-zero monthly_quota_gb.'
+        );
+      }
+      if (
+        extra.total_quota_gb !== null &&
+        extra.total_quota_gb !== undefined &&
+        extra.total_quota_gb !== '' &&
+        (typeof extra.total_quota_gb === 'boolean' ||
+          !Number.isFinite(Number(extra.total_quota_gb)) ||
+          Number(extra.total_quota_gb) !== 0)
+      ) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          'Unlimited order cannot carry a non-zero total_quota_gb.'
+        );
+      }
+      if (
+        extra.total_quota_bytes !== null &&
+        extra.total_quota_bytes !== undefined &&
+        extra.total_quota_bytes !== '' &&
+        (typeof extra.total_quota_bytes === 'boolean' ||
+          !Number.isFinite(Number(extra.total_quota_bytes)) ||
+          Number(extra.total_quota_bytes) !== 0)
+      ) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          'Unlimited order cannot carry a non-zero total_quota_bytes.'
+        );
+      }
+      return {
+        quotaMode: 'unlimited',
+        monthlyQuotaGb: null,
+        totalBytes: 0,
+        planId: verifiedPlanId,
+      };
+    }
+
+    // Finite server-verified order: MUST have valid positive integer monthly_quota_gb & mutually consistent totals
+    if (
+      (verifiedQuotaMode && verifiedQuotaMode !== 'finite') ||
+      extra.is_unlimited === true ||
+      hasExplicitUnlimitedInText
+    ) {
+      failClosed(
+        'CONFLICTING_QUOTA_METADATA',
+        'Order claims a finite SIM tier ID but carries Unlimited quota metadata.'
+      );
+    }
+    const parsedMonthly =
+      typeof rawMonthlyGb === 'boolean'
+        ? NaN
+        : typeof rawMonthlyGb === 'number'
+        ? rawMonthlyGb
+        : typeof rawMonthlyGb === 'string' && rawMonthlyGb.trim() !== ''
+        ? Number(rawMonthlyGb.trim())
+        : NaN;
+    if (
+      !Number.isFinite(parsedMonthly) ||
+      !Number.isSafeInteger(parsedMonthly) ||
+      parsedMonthly < 1 ||
+      parsedMonthly > MAX_FINITE_QUOTA_GB
+    ) {
+      failClosed(
+        'INVALID_QUOTA_METADATA',
+        `Finite order "${packageName}" has missing or out-of-range monthly_quota_gb (must be integer 1..${MAX_FINITE_QUOTA_GB} GB).`
+      );
+    }
+
+    if (explicitFiniteSignalGbs.size === 1) {
+      const labelGb = Array.from(explicitFiniteSignalGbs)[0];
+      if (labelGb !== parsedMonthly) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          `Order quota label (${labelGb}GB) conflicts with frozen monthly_quota_gb (${parsedMonthly}GB).`
+        );
+      }
+    }
+
+    const expectedTotalGb = parsedMonthly * safeMonths;
+    if (
+      extra.total_quota_gb !== null &&
+      extra.total_quota_gb !== undefined &&
+      extra.total_quota_gb !== ''
+    ) {
+      const parsedTotalGb =
+        typeof extra.total_quota_gb === 'boolean' ? NaN : Number(extra.total_quota_gb);
+      if (
+        !Number.isFinite(parsedTotalGb) ||
+        !Number.isSafeInteger(parsedTotalGb) ||
+        parsedTotalGb !== expectedTotalGb
+      ) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          `Order total_quota_gb (${String(extra.total_quota_gb)}) does not match monthly_quota_gb (${parsedMonthly}) × duration_months (${safeMonths}) = ${expectedTotalGb} GB.`
+        );
+      }
+    }
+
+    const totalBytes = toSafeFiniteBytes(parsedMonthly, MAX_FINITE_QUOTA_GB);
+    if (
+      extra.total_quota_bytes !== null &&
+      extra.total_quota_bytes !== undefined &&
+      extra.total_quota_bytes !== ''
+    ) {
+      const parsedTotalBytes =
+        typeof extra.total_quota_bytes === 'boolean' ? NaN : Number(extra.total_quota_bytes);
+      if (
+        !Number.isFinite(parsedTotalBytes) ||
+        !Number.isSafeInteger(parsedTotalBytes) ||
+        parsedTotalBytes !== totalBytes
+      ) {
+        failClosed(
+          'CONFLICTING_QUOTA_METADATA',
+          `Order total_quota_bytes (${String(extra.total_quota_bytes)}) does not match expected ${totalBytes} bytes (${expectedTotalGb} GB).`
+        );
+      }
+    }
+
+    return {
+      quotaMode: 'finite',
+      monthlyQuotaGb: parsedMonthly,
+      totalBytes,
+      planId: verifiedPlanId,
+    };
+  }
+
+  // 2. Legacy / backward-compatible order resolution (orders created before quota_verified_by_server)
+  let legacyParsedMonthlyGb: number | null = null;
+  if (
+    extra.monthly_quota_gb !== undefined &&
+    extra.monthly_quota_gb !== null &&
+    String(extra.monthly_quota_gb).trim() !== ''
+  ) {
+    try {
+      legacyParsedMonthlyGb = parseStrictSafeInt(
+        extra.monthly_quota_gb,
+        'monthly_quota_gb',
+        { min: 1, max: MAX_FINITE_QUOTA_GB, errorCode: 'INVALID_QUOTA_METADATA' }
+      );
+    } catch {
+      failClosed(
+        'INVALID_QUOTA_METADATA',
+        `Order carries invalid monthly_quota_gb (${String(extra.monthly_quota_gb)}). Finite packages cannot default to Unlimited.`
+      );
+    }
+  }
+
+  const candidateFields: unknown[] = [
+    extra.planId,
+    extra.tier_id,
+    extra.tierId,
+    extra.type,
+    extra.data_limit,
+    extra.dataLimit,
+    extra.traffic,
+    extra.plan,
+    packageName,
+    params.templateTrafficProfileName,
+  ];
+
+  const finiteGbs = new Set<number>();
+  let sawUnlimited = false;
+
+  for (const field of candidateFields) {
+    const parsed = parseExplicitRenewalQuotaSignal(field);
+    if (parsed.kind === 'ambiguous') {
+      failClosed(
+        'AMBIGUOUS_QUOTA_METADATA',
+        `Order contains ambiguous quota metadata (${String(field || '')}). Refusing to provision.`
+      );
+    }
+    if (parsed.kind === 'finite' && typeof parsed.monthlyGb === 'number') {
+      finiteGbs.add(parsed.monthlyGb);
+    } else if (parsed.kind === 'unlimited') {
+      sawUnlimited = true;
+    }
+  }
+
+  if (legacyParsedMonthlyGb !== null) {
+    finiteGbs.add(legacyParsedMonthlyGb);
+  }
+
+  if (finiteGbs.size > 1) {
+    failClosed(
+      'CONFLICTING_QUOTA_METADATA',
+      `Order contains conflicting finite quota values (${Array.from(finiteGbs).join('GB vs ')}GB).`
+    );
+  }
+
+  if (finiteGbs.size === 1 && sawUnlimited) {
+    failClosed(
+      'CONFLICTING_QUOTA_METADATA',
+      'Order contains conflicting finite GB and Unlimited quota signals.'
+    );
+  }
+
+  const legacyCanonicalPkg =
+    findCanonicalPackage(extra.package_id || extra.packageId) ||
+    findCanonicalPackage(packageName);
+
+  if (finiteGbs.size === 1) {
+    if (
+      legacyCanonicalPkg?.category === 'ROUTER' ||
+      String(extra.category || '').trim().toUpperCase() === 'ROUTER'
+    ) {
+      failClosed(
+        'CONFLICTING_PACKAGE_CATEGORY_METADATA',
+        'Router package cannot be provisioned with a finite SIM quota.'
+      );
+    }
+    const monthlyGb = Array.from(finiteGbs)[0];
+    const totalBytes = toSafeFiniteBytes(monthlyGb, MAX_FINITE_QUOTA_GB);
+    return {
+      quotaMode: 'finite',
+      monthlyQuotaGb: monthlyGb,
+      totalBytes,
+      planId: monthlyGb === 50 ? 'sim_50' : monthlyGb === 200 ? 'sim_200' : 'sim_100',
+    };
+  }
+
+  if (sawUnlimited) {
+    const isRouter =
+      legacyCanonicalPkg?.category === 'ROUTER' ||
+      /\brouter\b|\bhbb\b/i.test(`${packageName} ${String(extra.packageType || '')}`);
+    return {
+      quotaMode: 'unlimited',
+      monthlyQuotaGb: null,
+      totalBytes: 0,
+      planId: isRouter ? 'router_unlimited' : 'sim_unlimited',
+    };
+  }
+
+  if (
+    params.templateDefaultDataLimitGb !== null &&
+    params.templateDefaultDataLimitGb !== undefined &&
+    params.templateDefaultDataLimitGb !== ('' as any)
+  ) {
+    let templateGb: number | null = null;
+    try {
+      templateGb = parseStrictSafeInt(
+        params.templateDefaultDataLimitGb,
+        'templateDefaultDataLimitGb',
+        { min: 0, max: LEGACY_TEMPLATE_MAX_FINITE_QUOTA_GB, errorCode: 'INVALID_QUOTA_METADATA' }
+      );
+    } catch {
+      failClosed(
+        'INVALID_QUOTA_METADATA',
+        `Template default data limit (${String(params.templateDefaultDataLimitGb)}) is not a valid integer GB value.`
+      );
+    }
+    if (templateGb !== null && templateGb > 0) {
+      const totalBytes = toSafeFiniteBytes(templateGb, LEGACY_TEMPLATE_MAX_FINITE_QUOTA_GB);
+      return {
+        quotaMode: 'finite',
+        monthlyQuotaGb: templateGb,
+        totalBytes,
+        planId: templateGb === 50 ? 'sim_50' : templateGb === 200 ? 'sim_200' : 'sim_100',
+      };
+    }
+  }
+
+  return failClosed(
+    'UNVERIFIED_ORDER_QUOTA_METADATA',
+    `Cannot verify finite or unlimited quota for order package "${packageName}". Missing explicit quota metadata; refusing to default to Unlimited.`
+  );
+}
+
 /**
  * Resolves renewal quota entitlement from authoritative server-side metadata and package catalog
  * with safe backward compatibility for existing pending renewal requests.
@@ -2038,19 +2808,140 @@ export function resolveAuthoritativeRenewalQuota(
 ): AuthoritativeRenewalQuotaResult {
   const extra = params.extraNotes && typeof params.extraNotes === 'object' ? params.extraNotes : {};
   const renewReq = params.renewRequest || {};
-  const safeMonths = Math.max(1, Math.round(Number(params.durationMonths) || 1));
-  const BYTES_PER_GB = 1024 * 1024 * 1024;
+  const BYTES_PER_GB = DISCOUNT_BYTES_PER_GB;
+
+  let safeMonths = 1;
+  try {
+    safeMonths = parseStrictSafeInt(
+      params.durationMonths ?? 1,
+      'durationMonths',
+      { min: 1, max: 120, errorCode: 'INVALID_ORDER_DURATION' }
+    )!;
+  } catch (durErr: any) {
+    return {
+      resolved: false,
+      blockedReason: 'INVALID_ORDER_DURATION',
+      reason:
+        durErr?.message ||
+        `Invalid renewal duration (${String(params.durationMonths)}). Held for manual reconciliation.`,
+    };
+  }
+
+  for (const [durKey, durVal] of [
+    ['duration_months', extra.duration_months],
+    ['durationMonths', extra.durationMonths],
+    ['renewRequest.duration_months', renewReq.duration_months],
+  ] as const) {
+    if (durVal !== undefined && durVal !== null && durVal !== '') {
+      let parsedDur: number | null = null;
+      try {
+        parsedDur = parseStrictSafeInt(durVal, durKey, {
+          min: 1,
+          max: 120,
+          errorCode: 'INVALID_ORDER_DURATION',
+        });
+      } catch (err: any) {
+        return {
+          resolved: false,
+          blockedReason: 'INVALID_ORDER_DURATION',
+          reason: err?.message || `Invalid ${durKey} on renewal metadata.`,
+        };
+      }
+      if (parsedDur !== null && parsedDur !== safeMonths) {
+        return {
+          resolved: false,
+          blockedReason: 'CONFLICTING_DURATION_METADATA',
+          reason: `Conflicting ${durKey} (${parsedDur}) vs requested renewal duration (${safeMonths} month(s)). Held for manual reconciliation.`,
+        };
+      }
+    }
+  }
+
+  if (renewReq.amount !== undefined && renewReq.amount !== null && renewReq.amount !== '') {
+    try {
+      parseExactMoneyMinorUnits(renewReq.amount, 'amount', {
+        minMinor: 1,
+        maxMinor: 50_000_000,
+      });
+    } catch (moneyErr: any) {
+      return {
+        resolved: false,
+        blockedReason: 'INVALID_MONETARY_AMOUNT',
+        reason: moneyErr?.message || 'Invalid renewal payment amount. Held for manual reconciliation.',
+      };
+    }
+  }
+
+  const hasSigMetadata =
+    extra.server_verification_sig !== undefined ||
+    extra.server_sig_v !== undefined ||
+    extra.server_sig_scope !== undefined;
+  if (hasSigMetadata) {
+    const sigCheck = verifyOrderVerificationSignature({
+      entityType: 'renewal',
+      order: renewReq,
+      extra,
+    });
+    if (!sigCheck.valid) {
+      return {
+        resolved: false,
+        blockedReason: 'TAMPERED_ORDER_SIGNATURE',
+        reason: `Renewal metadata verification signature is invalid (${sigCheck.reason || 'SIGNATURE_MISMATCH'}). Held for manual reconciliation without modifying 3X-UI.`,
+      };
+    }
+  } else if (extra.quota_verified_by_server === true || hasServerReservedRenewalKeys(extra)) {
+    return {
+      resolved: false,
+      blockedReason: 'UNVERIFIED_RENEWAL_QUOTA_SIGNATURE',
+      reason:
+        'Renewal metadata claims server verification or server-reserved quota fields without a valid cryptographic signature. Held for manual reconciliation without modifying 3X-UI.',
+    };
+  }
+
+  // Verify target account / UUID binding matches the VPN account being renewed
+  const reqTargetUuid = String(extra.uuid || renewReq.uuid || '').trim().toLowerCase();
+  const actualAccountUuid = String(
+    params.vpnAccount?.uuid || params.vpnConfig?.uuid || ''
+  ).trim().toLowerCase();
+  if (reqTargetUuid && actualAccountUuid && reqTargetUuid !== actualAccountUuid) {
+    return {
+      resolved: false,
+      blockedReason: 'CONFLICTING_TARGET_ACCOUNT_BINDING',
+      reason: `Renewal metadata target UUID (${reqTargetUuid}) does not match target VPN account UUID (${actualAccountUuid}). Held for manual reconciliation.`,
+    };
+  }
+  const reqTargetAccId = String(extra.vpn_account_id || '').trim();
+  const actualAccountId = String(params.vpnAccount?.id || '').trim();
+  if (reqTargetAccId && actualAccountId && reqTargetAccId !== actualAccountId) {
+    return {
+      resolved: false,
+      blockedReason: 'CONFLICTING_TARGET_ACCOUNT_BINDING',
+      reason: `Renewal metadata target vpn_account_id (${reqTargetAccId}) does not match target VPN account ID (${actualAccountId}). Held for manual reconciliation.`,
+    };
+  }
 
   const isTierOnlyLabel = (raw: string): boolean => {
     const lower = raw.trim().toLowerCase();
-    return (
+    if (
+      lower === 'sim 50gb' ||
+      lower === 'sim_50' ||
+      lower === 'sim50' ||
       lower === 'sim 100gb' ||
       lower === 'sim_100' ||
+      lower === 'sim100' ||
+      lower === 'sim 200gb' ||
+      lower === 'sim_200' ||
+      lower === 'sim200' ||
       lower === 'sim unlimited' ||
       lower === 'sim_unlimited' ||
+      lower === 'simunlimited' ||
       lower === 'router unlimited' ||
-      lower === 'router_unlimited'
-    );
+      lower === 'router_unlimited' ||
+      lower === 'routerunlimited'
+    ) {
+      return true;
+    }
+    return /^sim\s+\d+\s*gb$/i.test(lower);
   };
 
   // 1a. Resolve existing account's authoritative package from vpnAccount / vpnConfig / parentOrder
@@ -2145,10 +3036,11 @@ export function resolveAuthoritativeRenewalQuota(
       : { valid: false, totalBytes: -1 };
   const dbAccTotalBytes = parsedDbAccTotal.valid ? parsedDbAccTotal.totalBytes : 0;
 
-  const accLimitSig = parseExplicitRenewalQuotaSignal(params.vpnAccount?.data_limit);
-  const cfgLimitSig = parseExplicitRenewalQuotaSignal(params.vpnConfig?.data_limit);
+  const accLimitSig = parseExplicitRenewalQuotaSignal(params.vpnAccount?.data_limit, params.tierQuotas);
+  const cfgLimitSig = parseExplicitRenewalQuotaSignal(params.vpnConfig?.data_limit, params.tierQuotas);
   const ordLimitSig = parseExplicitRenewalQuotaSignal(
-    params.parentOrder?.data_limit ?? params.parentOrder?.package_name
+    params.parentOrder?.data_limit ?? params.parentOrder?.package_name,
+    params.tierQuotas
   );
 
   const existingAccountIsConclusivelyFinite =
@@ -2168,6 +3060,9 @@ export function resolveAuthoritativeRenewalQuota(
   const isSpecialOffer = Boolean(extra.is_special_offer || extra.offer_id || extra.offer_name);
   const isServerVerified = extra.quota_verified_by_server === true;
 
+  const isFiniteCanonicalPlanId = (pid: CanonicalRenewalPlanId | null | undefined): boolean =>
+    pid === 'sim_50' || pid === 'sim_100' || pid === 'sim_200';
+
   const buildResolvedResult = (
     quotaMode: 'finite' | 'unlimited',
     monthlyQuotaGb: number | null,
@@ -2175,11 +3070,11 @@ export function resolveAuthoritativeRenewalQuota(
     source: string
   ): AuthoritativeRenewalQuotaResult => {
     // Category conflict checks
-    if (canonicalCategory === 'ROUTER' && (quotaMode === 'finite' || planId === 'sim_100')) {
+    if (canonicalCategory === 'ROUTER' && (quotaMode === 'finite' || isFiniteCanonicalPlanId(planId))) {
       return {
         resolved: false,
         blockedReason: 'CONFLICTING_PACKAGE_CATEGORY_METADATA',
-        reason: 'Router package cannot be renewed with a finite SIM 100GB quota. Held for manual reconciliation.',
+        reason: 'Router package cannot be renewed with a finite SIM quota. Held for manual reconciliation.',
       };
     }
     if (canonicalCategory === 'SIM' && planId === 'router_unlimited') {
@@ -2192,23 +3087,25 @@ export function resolveAuthoritativeRenewalQuota(
     // Router packages always use router_unlimited
     const finalPlanId: CanonicalRenewalPlanId =
       quotaMode === 'finite'
-        ? 'sim_100'
+        ? isFiniteCanonicalPlanId(planId)
+          ? planId
+          : 'sim_100'
         : canonicalCategory === 'ROUTER' || planId === 'router_unlimited'
         ? 'router_unlimited'
         : 'sim_unlimited';
 
-    // Tier downgrade protection: an existing conclusively Unlimited account cannot downgrade to finite 100GB
+    // Tier downgrade protection: an existing conclusively Unlimited account cannot downgrade to finite SIM
     if (quotaMode === 'finite' && existingAccountIsConclusivelyUnlimited) {
       return {
         resolved: false,
         blockedReason: 'CONFLICTING_TIER_DOWNGRADE_METADATA',
         reason:
-          'Renewal metadata claimed finite 100GB quota for an existing Unlimited VPN account. Tier downgrades are not supported; held for manual reconciliation.',
+          'Renewal metadata claimed finite SIM quota for an existing Unlimited VPN account. Tier downgrades are not supported; held for manual reconciliation.',
       };
     }
 
     // Tier upgrade & Special Offer anti-tamper protection:
-    // An existing conclusively finite 100GB account must NEVER become Unlimited unless:
+    // An existing conclusively finite account must NEVER become Unlimited unless:
     //   1. It is NOT a Special Offer renewal (or tier_upgrade_verified is explicitly true on server-verified metadata), AND
     //   2. The renewal carries authoritative server-verified tier upgrade confirmation (`quota_verified_by_server === true && tier_upgrade_verified === true`).
     // Legacy unverified metadata can NEVER bypass tier-upgrade validation.
@@ -2222,7 +3119,7 @@ export function resolveAuthoritativeRenewalQuota(
           resolved: false,
           blockedReason: 'CONFLICTING_SPECIAL_OFFER_QUOTA_METADATA',
           reason:
-            'Special Offer renewal claimed Unlimited quota for an existing finite 100GB VPN account. Held for manual reconciliation without modifying 3X-UI.',
+            'Special Offer renewal claimed Unlimited quota for an existing finite VPN account. Held for manual reconciliation without modifying 3X-UI.',
         };
       }
       if (!isServerVerified || extra.tier_upgrade_verified !== true) {
@@ -2230,20 +3127,39 @@ export function resolveAuthoritativeRenewalQuota(
           resolved: false,
           blockedReason: 'UNVERIFIED_LEGACY_TIER_UPGRADE',
           reason:
-            'Renewal claimed Unlimited quota for an existing finite 100GB VPN account without server-verified tier upgrade confirmation. Held for manual reconciliation without modifying 3X-UI.',
+            'Renewal claimed Unlimited quota for an existing finite VPN account without server-verified tier upgrade confirmation. Held for manual reconciliation without modifying 3X-UI.',
         };
       }
     }
 
+    const defaultPlanGb =
+      finalPlanId === 'sim_50'
+        ? params.tierQuotas?.sim50Gb || 50
+        : finalPlanId === 'sim_200'
+        ? params.tierQuotas?.sim200Gb || 200
+        : params.tierQuotas?.sim100Gb || 100;
+
+    const effectiveMonthlyGb = quotaMode === 'finite' ? Math.max(1, monthlyQuotaGb || defaultPlanGb) : null;
     const packageType: CanonicalRenewalPackageType =
       finalPlanId === 'router_unlimited'
         ? 'Router Unlimited'
         : finalPlanId === 'sim_unlimited'
         ? 'SIM Unlimited'
-        : 'SIM 100GB';
+        : `SIM ${effectiveMonthlyGb}GB`;
 
-    const effectiveMonthlyGb = quotaMode === 'finite' ? Math.max(1, monthlyQuotaGb || 100) : null;
-    const addedQuotaBytes = quotaMode === 'finite' && effectiveMonthlyGb ? effectiveMonthlyGb * BYTES_PER_GB * safeMonths : 0;
+    const addedQuotaBytes =
+      quotaMode === 'finite' && effectiveMonthlyGb ? effectiveMonthlyGb * BYTES_PER_GB * safeMonths : 0;
+
+    if (
+      quotaMode === 'finite' &&
+      (!Number.isFinite(addedQuotaBytes) || !Number.isSafeInteger(addedQuotaBytes) || addedQuotaBytes <= 0)
+    ) {
+      return {
+        resolved: false,
+        blockedReason: 'CONFLICTING_QUOTA_METADATA',
+        reason: 'Calculated renewal quota bytes exceeded safe integer bounds. Held for manual reconciliation.',
+      };
+    }
 
     return {
       resolved: true,
@@ -2257,10 +3173,26 @@ export function resolveAuthoritativeRenewalQuota(
     };
   };
 
-  // Helper to validate finite GB value in metadata (either 100GB/month rate or cumulative 100*safeMonths GB)
+  const allowedFiniteGbs = new Set<number>([
+    50,
+    100,
+    200,
+    ...(params.tierQuotas?.sim50Gb ? [params.tierQuotas.sim50Gb] : []),
+    ...(params.tierQuotas?.sim100Gb ? [params.tierQuotas.sim100Gb] : []),
+    ...(params.tierQuotas?.sim200Gb ? [params.tierQuotas.sim200Gb] : []),
+    ...(Array.isArray(params.allowedFiniteMonthlyGbs) ? params.allowedFiniteMonthlyGbs : []),
+  ]);
+
+  // Helper to validate finite GB value in legacy metadata (either monthly rate or cumulative monthly*safeMonths GB)
   const normalizeCanonicalFiniteMonthlyGb = (rawGb: number): number | null => {
-    if (rawGb === 100) return 100;
-    if (safeMonths > 1 && rawGb === 100 * safeMonths) return 100;
+    if (allowedFiniteGbs.has(rawGb)) return rawGb;
+    if (safeMonths > 1) {
+      for (const allowedGb of allowedFiniteGbs) {
+        if (rawGb === allowedGb * safeMonths) {
+          return allowedGb;
+        }
+      }
+    }
     return null;
   };
 
@@ -2275,8 +3207,9 @@ export function resolveAuthoritativeRenewalQuota(
       };
     }
 
-    const expectedMode: 'finite' | 'unlimited' = verifiedPlanId === 'sim_100' ? 'finite' : 'unlimited';
-    const expectedMonthlyGb = expectedMode === 'finite' ? 100 : null;
+    const expectedMode: 'finite' | 'unlimited' = isFiniteCanonicalPlanId(verifiedPlanId)
+      ? 'finite'
+      : 'unlimited';
 
     // Cross-validate co-located fields for internal consistency (defense in depth against tampered/corrupted rows)
     const rawQuotaMode = extra.quota_mode !== undefined && extra.quota_mode !== null ? String(extra.quota_mode).trim().toLowerCase() : '';
@@ -2288,23 +3221,58 @@ export function resolveAuthoritativeRenewalQuota(
       };
     }
 
-    if (extra.monthly_quota_gb !== undefined && extra.monthly_quota_gb !== null && extra.monthly_quota_gb !== '') {
-      const numGb = Number(extra.monthly_quota_gb);
-      if (expectedMode === 'unlimited' && Number.isFinite(numGb) && numGb > 0) {
-        return {
-          resolved: false,
-          blockedReason: 'CONFLICTING_QUOTA_METADATA',
-          reason: `Conflicting monthly_quota_gb (${numGb}) for unlimited verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
-        };
+    let expectedMonthlyGb: number | null = null;
+    const hasExplicitMonthlyQuotaField =
+      extra.monthly_quota_gb !== undefined &&
+      extra.monthly_quota_gb !== null &&
+      String(extra.monthly_quota_gb).trim() !== '';
+
+    if (expectedMode === 'unlimited') {
+      if (hasExplicitMonthlyQuotaField) {
+        const numGb = Number(extra.monthly_quota_gb);
+        if (typeof extra.monthly_quota_gb === 'boolean' || !Number.isFinite(numGb) || numGb > 0 || numGb < 0) {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Conflicting monthly_quota_gb (${String(extra.monthly_quota_gb)}) for unlimited verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
+          };
+        }
       }
-      if (expectedMode === 'finite' && (!Number.isFinite(numGb) || numGb !== 100)) {
+      expectedMonthlyGb = null;
+    } else {
+      // expectedMode === 'finite'
+      if (hasExplicitMonthlyQuotaField) {
+        const numGb = Number(extra.monthly_quota_gb);
+        if (
+          typeof extra.monthly_quota_gb === 'boolean' ||
+          !Number.isFinite(numGb) ||
+          !Number.isSafeInteger(numGb) ||
+          numGb < 1 ||
+          numGb > 10000
+        ) {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Invalid or non-positive monthly_quota_gb (${String(extra.monthly_quota_gb)}) for finite verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
+          };
+        }
+        expectedMonthlyGb = numGb;
+      } else if (verifiedPlanId === 'sim_100') {
+        expectedMonthlyGb = 100;
+      } else {
         return {
           resolved: false,
-          blockedReason: 'CONFLICTING_QUOTA_METADATA',
-          reason: `Conflicting monthly_quota_gb (${String(extra.monthly_quota_gb)}) for finite verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
+          blockedReason: 'UNVERIFIED_RENEWAL_QUOTA_METADATA',
+          reason: `Server-verified finite renewal ('${verifiedPlanId}') is missing monthly_quota_gb. Held for manual reconciliation.`,
         };
       }
     }
+
+    const rowTierQuotas = {
+      sim50Gb: verifiedPlanId === 'sim_50' && expectedMonthlyGb ? expectedMonthlyGb : params.tierQuotas?.sim50Gb || 50,
+      sim100Gb: verifiedPlanId === 'sim_100' && expectedMonthlyGb ? expectedMonthlyGb : params.tierQuotas?.sim100Gb || 100,
+      sim200Gb: verifiedPlanId === 'sim_200' && expectedMonthlyGb ? expectedMonthlyGb : params.tierQuotas?.sim200Gb || 200,
+    };
 
     const coLocatedFields: Array<{ name: string; val: unknown }> = [
       { name: 'planId', val: extra.planId ?? extra.plan_id },
@@ -2314,7 +3282,17 @@ export function resolveAuthoritativeRenewalQuota(
     ];
 
     for (const field of coLocatedFields) {
-      const sig = parseExplicitRenewalQuotaSignal(field.val);
+      if (field.name === 'planId' && field.val !== undefined && field.val !== null && String(field.val).trim() !== '') {
+        const colPlanId = normalizeCanonicalRenewalPlanId(field.val);
+        if (colPlanId && colPlanId !== verifiedPlanId) {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Conflicting planId ('${String(field.val)}') vs verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
+          };
+        }
+      }
+      const sig = parseExplicitRenewalQuotaSignal(field.val, rowTierQuotas);
       if (sig.kind === 'ambiguous') {
         return {
           resolved: false,
@@ -2340,8 +3318,100 @@ export function resolveAuthoritativeRenewalQuota(
         return {
           resolved: false,
           blockedReason: 'CONFLICTING_QUOTA_METADATA',
-          reason: `Conflicting monthly GB (${sig.monthlyGb}GB) in ${field.name} vs verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
+          reason: `Conflicting monthly GB (${sig.monthlyGb}GB) in ${field.name} vs verified_plan_id ('${verifiedPlanId}', expected ${expectedMonthlyGb}GB). Held for manual reconciliation.`,
         };
+      }
+    }
+
+    if (
+      (expectedMode === 'unlimited' && extra.is_unlimited === false) ||
+      (expectedMode === 'finite' && extra.is_unlimited === true)
+    ) {
+      return {
+        resolved: false,
+        blockedReason: 'CONFLICTING_QUOTA_METADATA',
+        reason: `Conflicting is_unlimited (${String(extra.is_unlimited)}) vs verified_plan_id ('${verifiedPlanId}'). Held for manual reconciliation.`,
+      };
+    }
+
+    if (expectedMode === 'unlimited') {
+      if (
+        extra.total_quota_gb !== undefined &&
+        extra.total_quota_gb !== null &&
+        extra.total_quota_gb !== '' &&
+        Number(extra.total_quota_gb) !== 0
+      ) {
+        return {
+          resolved: false,
+          blockedReason: 'CONFLICTING_QUOTA_METADATA',
+          reason: 'Unlimited renewal cannot carry a non-zero total_quota_gb.',
+        };
+      }
+      if (
+        extra.total_quota_bytes !== undefined &&
+        extra.total_quota_bytes !== null &&
+        extra.total_quota_bytes !== '' &&
+        Number(extra.total_quota_bytes) !== 0
+      ) {
+        return {
+          resolved: false,
+          blockedReason: 'CONFLICTING_QUOTA_METADATA',
+          reason: 'Unlimited renewal cannot carry a non-zero total_quota_bytes.',
+        };
+      }
+    } else if (expectedMonthlyGb !== null) {
+      const expectedTotalGb = expectedMonthlyGb * safeMonths;
+      const expectedTotalBytes = expectedTotalGb * BYTES_PER_GB;
+      if (
+        extra.total_quota_gb !== undefined &&
+        extra.total_quota_gb !== null &&
+        extra.total_quota_gb !== ''
+      ) {
+        let parsedTotGb: number | null = null;
+        try {
+          parsedTotGb = parseStrictSafeInt(extra.total_quota_gb, 'total_quota_gb', {
+            min: 1,
+            max: MAX_FINITE_QUOTA_GB * 120,
+          });
+        } catch {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Invalid total_quota_gb (${String(extra.total_quota_gb)}) on finite renewal.`,
+          };
+        }
+        if (parsedTotGb !== expectedTotalGb) {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Conflicting total_quota_gb (${parsedTotGb}) vs expected ${expectedTotalGb} GB.`,
+          };
+        }
+      }
+      if (
+        extra.total_quota_bytes !== undefined &&
+        extra.total_quota_bytes !== null &&
+        extra.total_quota_bytes !== ''
+      ) {
+        let parsedTotBytes: number | null = null;
+        try {
+          parsedTotBytes = parseStrictSafeInt(extra.total_quota_bytes, 'total_quota_bytes', {
+            min: 1,
+          });
+        } catch {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Invalid total_quota_bytes (${String(extra.total_quota_bytes)}) on finite renewal.`,
+          };
+        }
+        if (parsedTotBytes !== expectedTotalBytes) {
+          return {
+            resolved: false,
+            blockedReason: 'CONFLICTING_QUOTA_METADATA',
+            reason: `Conflicting total_quota_bytes (${parsedTotBytes}) vs expected ${expectedTotalBytes} bytes.`,
+          };
+        }
       }
     }
 
@@ -2349,12 +3419,19 @@ export function resolveAuthoritativeRenewalQuota(
   }
 
   // 3. Legacy pending renewal compatibility path (older requests created before server-verified quota metadata)
+  const existingFiniteMonthlyGb: number | null =
+    accLimitSig.kind === 'finite' && typeof accLimitSig.monthlyGb === 'number'
+      ? accLimitSig.monthlyGb
+      : cfgLimitSig.kind === 'finite' && typeof cfgLimitSig.monthlyGb === 'number'
+      ? cfgLimitSig.monthlyGb
+      : ordLimitSig.kind === 'finite' && typeof ordLimitSig.monthlyGb === 'number'
+      ? ordLimitSig.monthlyGb
+      : null;
+
   const legacyFields: Array<{ name: string; val: unknown }> = [
-    { name: 'verified_plan_id', val: extra.verified_plan_id },
     { name: 'planId', val: extra.planId ?? extra.plan_id ?? renewReq.plan_id },
     { name: 'package_type', val: extra.package_type ?? extra.packageType },
     { name: 'data_limit', val: extra.data_limit ?? extra.dataLimit },
-    { name: 'quota_mode', val: extra.quota_mode },
     { name: 'plan_name', val: renewReq.plan_name ?? extra.plan_name ?? extra.planName },
   ];
 
@@ -2377,24 +3454,7 @@ export function resolveAuthoritativeRenewalQuota(
       explicitCanonicalPlanId = normalizedPlan;
     }
 
-    if (field.name === 'quota_mode') {
-      const qm = String(field.val).trim().toLowerCase();
-      if (qm === 'finite') {
-        if (foundFiniteGb === null) foundFiniteGb = 100;
-        continue;
-      }
-      if (qm === 'unlimited') {
-        foundUnlimited = true;
-        continue;
-      }
-      return {
-        resolved: false,
-        blockedReason: 'AMBIGUOUS_QUOTA_METADATA',
-        reason: `Unrecognized legacy quota_mode '${qm}'. Held for manual reconciliation.`,
-      };
-    }
-
-    const sig = parseExplicitRenewalQuotaSignal(field.val);
+    const sig = parseExplicitRenewalQuotaSignal(field.val, params.tierQuotas);
     if (sig.kind === 'ambiguous') {
       return {
         resolved: false,
@@ -2433,14 +3493,66 @@ export function resolveAuthoritativeRenewalQuota(
   }
 
   if (foundFiniteGb !== null) {
-    if (explicitCanonicalPlanId && explicitCanonicalPlanId !== 'sim_100') {
+    if (explicitCanonicalPlanId && !isFiniteCanonicalPlanId(explicitCanonicalPlanId)) {
       return {
         resolved: false,
         blockedReason: 'CONFLICTING_QUOTA_METADATA',
         reason: `Finite quota indicator conflicts with plan ID '${explicitCanonicalPlanId}'. Held for manual reconciliation.`,
       };
     }
-    return buildResolvedResult('finite', foundFiniteGb, 'sim_100', 'legacy_explicit_metadata');
+    const sim50Allowed = new Set([50, ...(params.tierQuotas?.sim50Gb ? [params.tierQuotas.sim50Gb] : [])]);
+    const sim100Allowed = new Set([100, ...(params.tierQuotas?.sim100Gb ? [params.tierQuotas.sim100Gb] : [])]);
+    const sim200Allowed = new Set([200, ...(params.tierQuotas?.sim200Gb ? [params.tierQuotas.sim200Gb] : [])]);
+
+    if (explicitCanonicalPlanId === 'sim_50' && !sim50Allowed.has(foundFiniteGb)) {
+      return {
+        resolved: false,
+        blockedReason: 'CONFLICTING_QUOTA_METADATA',
+        reason: `Finite quota (${foundFiniteGb}GB) conflicts with plan ID 'sim_50'. Held for manual reconciliation.`,
+      };
+    }
+    if (explicitCanonicalPlanId === 'sim_100' && !sim100Allowed.has(foundFiniteGb)) {
+      return {
+        resolved: false,
+        blockedReason: 'CONFLICTING_QUOTA_METADATA',
+        reason: `Finite quota (${foundFiniteGb}GB) conflicts with plan ID 'sim_100'. Held for manual reconciliation.`,
+      };
+    }
+    if (explicitCanonicalPlanId === 'sim_200' && !sim200Allowed.has(foundFiniteGb)) {
+      return {
+        resolved: false,
+        blockedReason: 'CONFLICTING_QUOTA_METADATA',
+        reason: `Finite quota (${foundFiniteGb}GB) conflicts with plan ID 'sim_200'. Held for manual reconciliation.`,
+      };
+    }
+
+    if (existingFiniteMonthlyGb !== null && foundFiniteGb > existingFiniteMonthlyGb) {
+      return {
+        resolved: false,
+        blockedReason: 'UNVERIFIED_LEGACY_TIER_UPGRADE',
+        reason: `Unsigned legacy renewal metadata cannot upgrade finite tier from ${existingFiniteMonthlyGb}GB to ${foundFiniteGb}GB without server verification. Held for manual reconciliation.`,
+      };
+    }
+
+    const inferredFinitePlanId: CanonicalRenewalPlanId | null =
+      explicitCanonicalPlanId ||
+      (sim50Allowed.has(foundFiniteGb)
+        ? 'sim_50'
+        : sim200Allowed.has(foundFiniteGb)
+        ? 'sim_200'
+        : sim100Allowed.has(foundFiniteGb)
+        ? 'sim_100'
+        : null);
+
+    if (!inferredFinitePlanId) {
+      return {
+        resolved: false,
+        blockedReason: 'UNVERIFIED_RENEWAL_QUOTA_METADATA',
+        reason: `Unverified finite renewal quota (${foundFiniteGb}GB) cannot be mapped to a canonical SIM tier without server verification. Held for manual reconciliation.`,
+      };
+    }
+
+    return buildResolvedResult('finite', foundFiniteGb, inferredFinitePlanId, 'legacy_explicit_metadata');
   }
 
   if (foundUnlimited) {
@@ -2462,7 +3574,7 @@ export function resolveAuthoritativeRenewalQuota(
     resolved: false,
     blockedReason: 'UNVERIFIED_RENEWAL_QUOTA_METADATA',
     reason:
-      'Renewal quota tier (100GB vs Unlimited) could not be conclusively verified from authoritative package metadata. Held for manual reconciliation without changing 3X-UI.',
+      'Renewal quota tier (finite GB vs Unlimited) could not be conclusively verified from authoritative package metadata. Held for manual reconciliation without changing 3X-UI.',
   };
 }
 
@@ -2562,16 +3674,30 @@ export const updateClientExpiry = async (
 
         if (clientIndex >= 0) {
       const c = clients[clientIndex];
-      const panelExpiry = Number(c.expiryTime || 0);
-      const dbExpiry = Number(fallbackCurrentExpiryMs || 0);
-      const currentExpiry = Math.max(
-        Number.isFinite(panelExpiry) ? panelExpiry : 0,
-        Number.isFinite(dbExpiry) ? dbExpiry : 0
-      );
+      const panelExpiry = normalizeAuthoritativeExpiryMs(c.expiryTime, {
+        allowZero: true,
+        context: 'updateClientExpiry live panel expiryTime',
+      });
+      const dbExpiry =
+        fallbackCurrentExpiryMs !== undefined &&
+        fallbackCurrentExpiryMs !== null &&
+        String(fallbackCurrentExpiryMs).trim() !== ''
+          ? normalizeAuthoritativeExpiryMs(fallbackCurrentExpiryMs, {
+              allowZero: true,
+              context: 'updateClientExpiry fallback expiry',
+            })
+          : 0;
+      const currentExpiry = Math.max(panelExpiry, dbExpiry);
 
       const now = deps?.nowMs ?? Date.now();
       const baseTime = currentExpiry > now ? currentExpiry : now;
-      const new_expiryTime = addCalendarMonths(baseTime, durationMonths);
+      const new_expiryTime = normalizeAuthoritativeExpiryMs(
+        addCalendarMonths(baseTime, durationMonths),
+        {
+          allowZero: false,
+          context: 'updateClientExpiry computed renewal expiryTime',
+        }
+      );
 
       // Resolve traffic / data quota strictly from server-verified quota or explicit non-ambiguous planName.
       // NEVER default missing, unknown, or ambiguous plan strings or invalid live totalGB to Unlimited (0).
@@ -2623,12 +3749,14 @@ export const updateClientExpiry = async (
         }
       } else {
         const parsedPlanSignal = parseExplicitRenewalQuotaSignal(planName);
-        const isCanonicalFiniteRate =
+        if (
           parsedPlanSignal.kind === 'finite' &&
-          (parsedPlanSignal.monthlyGb === 100 ||
-            (safeMonths > 1 && parsedPlanSignal.monthlyGb === 100 * safeMonths));
-        if (isCanonicalFiniteRate) {
-          const packageDataLimitBytes = 100 * 1024 * 1024 * 1024 * safeMonths;
+          parsedPlanSignal.monthlyGb &&
+          Number.isSafeInteger(parsedPlanSignal.monthlyGb) &&
+          parsedPlanSignal.monthlyGb >= 1 &&
+          parsedPlanSignal.monthlyGb <= 10000
+        ) {
+          const packageDataLimitBytes = parsedPlanSignal.monthlyGb * 1024 * 1024 * 1024 * safeMonths;
           const baseBytes =
             currentExpiry <= now && liveUsedBytes > 0
               ? liveUsedBytes
@@ -2638,7 +3766,7 @@ export const updateClientExpiry = async (
           newTotalBytes = 0; // Explicitly Unlimited
         } else {
           const unverifiedErr: any = new Error(
-            `Cannot verify renewal data quota tier (100GB vs Unlimited) from plan metadata ('${String(planName || '')}'). Refusing to default to Unlimited; manual reconciliation required.`
+            `Cannot verify renewal data quota tier (finite GB vs Unlimited) from plan metadata ('${String(planName || '')}'). Refusing to default to Unlimited; manual reconciliation required.`
           );
           unverifiedErr.statusCode = 409;
           unverifiedErr.code =
@@ -2738,8 +3866,8 @@ export const updateClientExpiry = async (
         { ep: `/panel/api/clients/update/${c.email}`, body: finalPayload }
       ];
 
-      const preMutationEnable = Boolean(c.enable);
-      const preMutationExpiryTime = Number(c.expiryTime || 0);
+      const preMutationEnable = typeof c.enable === 'boolean' ? c.enable : Boolean(c.enable);
+      const preMutationExpiryTime = panelExpiry;
       const preMutationTotalGB = Number(c.totalGB || 0);
 
       // Fetch the client again from 3X-UI and verify that enable === true, expiryTime is in the future,
@@ -2789,8 +3917,16 @@ export const updateClientExpiry = async (
           return { verified: false, client: null, stateStrictlyUnchanged: false };
         }
 
-        const freshExpiry = Number(freshClient.expiryTime || 0);
-        const freshEnable = Boolean(freshClient.enable);
+        let freshExpiry = -1;
+        try {
+          freshExpiry = normalizeAuthoritativeExpiryMs(freshClient.expiryTime, {
+            allowZero: true,
+            context: 'updateClientExpiry read-back expiryTime',
+          });
+        } catch {
+          freshExpiry = -1;
+        }
+        const freshEnable = typeof freshClient.enable === 'boolean' ? freshClient.enable : null;
         const freshTotalGB = Number(freshClient.totalGB || 0);
         const isEnabled = freshClient.enable === true;
         const isFutureExpiry = freshExpiry > now && Math.abs(freshExpiry - expectedExpiryTime) <= 1000;
@@ -3420,7 +4556,7 @@ export function calculateOrderDurationAndExpiry(params: {
     const numMatch = rawDurationStr.match(/(\d+)/);
     if (numMatch) {
       const n = parseInt(numMatch[1], 10);
-      if (rawDurationStr.toLowerCase().includes('month') || [1, 3, 6, 12].includes(n)) {
+      if (rawDurationStr.toLowerCase().includes('month') || [1, 2, 3, 4, 6, 12].includes(n)) {
         durationMonths = n;
       }
     }
@@ -3434,24 +4570,50 @@ export function calculateOrderDurationAndExpiry(params: {
   if (durationMonths === 12) days = 365;
 
   if (params.durationProfiles) {
-    if (params.durationProfiles[rawDurationStr]) {
-      days = Number(params.durationProfiles[rawDurationStr]);
-    } else if (params.durationProfiles[canonicalDurationKey]) {
-      days = Number(params.durationProfiles[canonicalDurationKey]);
+    const rawProfileVal =
+      params.durationProfiles[rawDurationStr] !== undefined
+        ? params.durationProfiles[rawDurationStr]
+        : params.durationProfiles[canonicalDurationKey];
+    if (rawProfileVal !== undefined) {
+      const parsedDays = Number(rawProfileVal);
+      if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+        const durErr: any = new Error(
+          `Invalid duration profile override '${String(rawProfileVal)}' for duration '${rawDurationStr}'.`
+        );
+        durErr.statusCode = 400;
+        durErr.code = 'INVALID_EXPIRY_TIMESTAMP';
+        durErr.beforeExternalWrite = true;
+        durErr.xuiUncertain = false;
+        throw durErr;
+      }
+      days = parsedDays;
     }
   }
 
-  const validExistingExpiry =
+  let normalizedExistingExpiry = 0;
+  if (
     params.isExtendingExistingAccount &&
-    params.existingExpiryMs &&
-    Number.isFinite(Number(params.existingExpiryMs)) &&
-    Number(params.existingExpiryMs) > now
-      ? Number(params.existingExpiryMs)
+    params.existingExpiryMs !== undefined &&
+    params.existingExpiryMs !== null &&
+    String(params.existingExpiryMs).trim() !== ''
+  ) {
+    normalizedExistingExpiry = normalizeAuthoritativeExpiryMs(params.existingExpiryMs, {
+      allowZero: true,
+      context: 'calculateOrderDurationAndExpiry existingExpiryMs',
+    });
+  }
+
+  const validExistingExpiry =
+    params.isExtendingExistingAccount && normalizedExistingExpiry > now
+      ? normalizedExistingExpiry
       : now;
 
-  const expiryMs = params.isExtendingExistingAccount
-    ? addCalendarMonths(validExistingExpiry, durationMonths)
-    : validExistingExpiry + days * 24 * 60 * 60 * 1000;
+  const expiryMs = normalizeAuthoritativeExpiryMs(
+    params.isExtendingExistingAccount
+      ? addCalendarMonths(validExistingExpiry, durationMonths)
+      : validExistingExpiry + days * 24 * 60 * 60 * 1000,
+    { allowZero: false, context: 'calculateOrderDurationAndExpiry expiryMs' }
+  );
   return { days, durationMonths, expiryMs };
 }
 
@@ -3713,13 +4875,21 @@ export function isPermissionOrAuthLockError(err: any): boolean {
 export function buildDurableLockFailureError(
   lockRes: DurableLockAcquireResult,
   targetLabel: string
-): Error & { statusCode: number; code: string } {
+): Error & {
+  statusCode: number;
+  code: string;
+  beforeExternalWrite?: boolean;
+  xuiUncertain?: boolean;
+  markLockUncertain?: boolean;
+} {
   const err: any = new Error();
   if (lockRes.failureKind === 'permission_error') {
     err.message =
       'Backend provisioning lock permission error. Please verify server service-role configuration before retrying.';
     err.statusCode = 503;
     err.code = 'LOCK_PERMISSION_ERROR';
+    err.beforeExternalWrite = true;
+    err.xuiUncertain = false;
     return err;
   }
 
@@ -3732,6 +4902,8 @@ export function buildDurableLockFailureError(
       'Provisioning coordination service is temporarily unavailable. Please check status and retry shortly.';
     err.statusCode = 503;
     err.code = 'LOCK_SERVICE_UNAVAILABLE';
+    err.beforeExternalWrite = true;
+    err.xuiUncertain = false;
     return err;
   }
 
@@ -3739,6 +4911,9 @@ export function buildDurableLockFailureError(
     err.message = `${targetLabel} has an uncertain prior external provisioning state and requires manual reconciliation before retrying.`;
     err.statusCode = 409;
     err.code = 'RECONCILIATION_REQUIRED';
+    err.beforeExternalWrite = false;
+    err.xuiUncertain = true;
+    err.markLockUncertain = true;
     return err;
   }
 
@@ -3746,12 +4921,16 @@ export function buildDurableLockFailureError(
     err.message = `${targetLabel} rejection is currently in progress. Please wait and check current status.`;
     err.statusCode = 409;
     err.code = 'OPERATION_IN_PROGRESS';
+    err.beforeExternalWrite = false;
+    err.xuiUncertain = false;
     return err;
   }
 
   err.message = `${targetLabel} is already being processed by another operation. Please wait and check current status.`;
   err.statusCode = 409;
   err.code = 'OPERATION_IN_PROGRESS';
+  err.beforeExternalWrite = false;
+  err.xuiUncertain = false;
   return err;
 }
 
@@ -4277,7 +5456,13 @@ export const provisionOrderClient = async (
   let xuiWriteAttempted = false;
   let externalXuiWritePhaseEntered = false;
   let xuiWriteConfirmed = false;
+  let dbFinalized = false;
   let newlyInsertedProvisionalGrantId: string | null = null;
+  let newlyInsertedTrialGrantId: string | null = null;
+  let isTrialOrderAttempt = false;
+  let priorOrderHadUncertainState = false;
+  let authoritativeGrantIdForCleanup: string | null = null;
+  let currentTrialUuidForCleanup: string | null = null;
   let priorGrantExisted = false;
   let priorOrderHadUuid = false;
   let prePersistedOrderUuid: string | null = null;
@@ -4292,6 +5477,8 @@ export const provisionOrderClient = async (
         console.error(`[3X-UI Provisioning] Order '${orderId}' not found in database. Fetch error:`, fetchErr);
         const notFoundErr: any = new Error(`Order '${orderId}' not found in database.`);
         notFoundErr.statusCode = 404;
+        notFoundErr.beforeExternalWrite = true;
+        notFoundErr.xuiUncertain = false;
         throw notFoundErr;
       }
       order = queryOrder;
@@ -4432,10 +5619,14 @@ export const provisionOrderClient = async (
     }
     priorGrantExisted = Boolean(existingGrantRow);
     targetOrderIdForCleanup = String(order.id || '');
+    authoritativeGrantIdForCleanup = existingGrantRow?.id || null;
 
     const rawStatusLower = String(order.status || '').toLowerCase().trim();
     const rawPayLower = String(order.payment_status || '').toLowerCase().trim();
     const rawProvLower = String(order.provisioning_status || '').toLowerCase().trim();
+    priorOrderHadUncertainState = Boolean(
+      rawProvLower === 'uncertain' || existingGrantRow?.status === 'uncertain'
+    );
 
     if (
       rawStatusLower === 'rejected' ||
@@ -4457,6 +5648,8 @@ export const provisionOrderClient = async (
       }
       const rejErr: any = new Error(`Order '${order.order_id || order.id}' has already been rejected and cannot be provisioned or approved.`);
       rejErr.statusCode = 409;
+      rejErr.beforeExternalWrite = true;
+      rejErr.xuiUncertain = false;
       throw rejErr;
     }
 
@@ -4556,7 +5749,7 @@ export const provisionOrderClient = async (
 
       // Mark authoritative entitlement grant as verified FIRST (fail closed if ledger update fails)
       if (existingGrantRow?.id) {
-        const { error: verifyGrantErr } = await dbClient
+        const { data: grantRows, error: verifyGrantErr } = await dbClient
           .from('vpn_entitlement_grants')
           .update({
             status: 'verified',
@@ -4564,13 +5757,19 @@ export const provisionOrderClient = async (
             verified_by: options?.adminLabel || 'Admin',
             updated_at: nowIso,
           })
-          .eq('id', existingGrantRow.id);
+          .eq('id', existingGrantRow.id)
+          .select('id');
         if (verifyGrantErr) {
           throw new Error(`Failed to mark vpn_entitlement_grants verified: ${verifyGrantErr.message}`);
         }
+        if (countAffectedDbRows(grantRows) !== 1) {
+          throw new Error(
+            `vpn_entitlement_grants confirmation affected ${countAffectedDbRows(grantRows)} row(s) for id=${existingGrantRow.id}; expected 1.`
+          );
+        }
       }
 
-      const { error: confirmOrderErr } = await dbClient
+      const { data: confirmOrderRows, error: confirmOrderErr } = await dbClient
         .from('orders')
         .update({
           payment_status: 'Paid',
@@ -4578,11 +5777,18 @@ export const provisionOrderClient = async (
           provisioning_status: 'completed',
           updated_at: nowIso,
         })
-        .eq('id', order.id);
+        .eq('id', order.id)
+        .select('id');
 
       if (confirmOrderErr) {
         throw new Error(`Failed to confirm payment on provisionally active order: ${confirmOrderErr.message}`);
       }
+      if (countAffectedDbRows(confirmOrderRows) !== 1) {
+        throw new Error(
+          `orders provisional confirmation affected ${countAffectedDbRows(confirmOrderRows)} row(s) for id=${order.id}; expected 1.`
+        );
+      }
+      dbFinalized = true;
 
       const packageNameForNotif = extra.package_name || extra.packageName || extra.plan || extra.package || order.package_name || 'FIREVPN Package';
       const durationForNotif = extra.duration || (extra.duration_months ? `${extra.duration_months} Months` : '1 Month');
@@ -4670,6 +5876,66 @@ export const provisionOrderClient = async (
   const customerName = extra.configurationName || extra.customerName || extra.name || extra.full_name || (order.email ? order.email.split('@')[0] : 'Customer');
   const customerId = order.customer_id || extra.customer_id || '';
   const extendUuid = String(extra.extend_uuid || extra.existing_uuid || extra.extendUuid || '').trim();
+  const isTrialOrderEarly = hasUntrustedOrExplicitTrialIndicators({ order, extra });
+  isTrialOrderAttempt = isTrialOrderEarly;
+
+  if (extra.manual_billing_only === true) {
+    const billingErr: any = new Error('Manual billing payments cannot be provisioned as VPN packages.');
+    billingErr.statusCode = 400;
+    billingErr.code = 'MANUAL_BILLING_ORDER_NOT_PROVISIONABLE';
+    billingErr.beforeExternalWrite = true;
+    billingErr.xuiUncertain = false;
+    throw billingErr;
+  }
+
+  if (isTrialOrderEarly) {
+    resolveAuthoritativeOrderProvisioningQuota({
+      order,
+      extra,
+      packageName,
+      durationMonths: 1,
+      isTrialOrder: true,
+      requireSignatureForVerified: true,
+    });
+    if (priorOrderHadUncertainState) {
+      const reconReqErr: any = new Error(
+        `Trial order '${order.order_id || order.id}' has an uncertain provisioning state and requires reconciliation before creating or modifying clients.`
+      );
+      reconReqErr.statusCode = 409;
+      reconReqErr.code = 'RECONCILIATION_REQUIRED';
+      reconReqErr.beforeExternalWrite = false;
+      reconReqErr.xuiUncertain = true;
+      reconReqErr.markLockUncertain = true;
+      throw reconReqErr;
+    }
+  } else if (
+    extra.server_verification_sig !== undefined ||
+    extra.server_sig_v !== undefined ||
+    extra.server_sig_scope !== undefined ||
+    extra.quota_verified_by_server === true ||
+    hasModernOrServerReservedOrderFields(extra)
+  ) {
+    const earlyDurationStr = extra.duration || (extra.duration_months ? `${extra.duration_months} Months` : '1 Month');
+    const earlyDur = calculateOrderDurationAndExpiry({
+      duration: earlyDurationStr,
+      durationMonths: extra.duration_months ? Number(extra.duration_months) : null,
+      isTrialOrder: false,
+    });
+    const rawEarlyDurMonths =
+      extra.duration_months !== undefined && extra.duration_months !== null && extra.duration_months !== ''
+        ? extra.duration_months
+        : extra.durationMonths !== undefined && extra.durationMonths !== null && extra.durationMonths !== ''
+        ? extra.durationMonths
+        : earlyDur.durationMonths;
+    resolveAuthoritativeOrderProvisioningQuota({
+      order,
+      extra,
+      packageName,
+      durationMonths: rawEarlyDurMonths as number,
+      isTrialOrder: false,
+      requireSignatureForVerified: true,
+    });
+  }
 
   console.log('=== [PURCHASE FLOW LOGGING START] ===');
   console.log('[Purchase Flow] Purchase request payload:', {
@@ -4688,7 +5954,10 @@ export const provisionOrderClient = async (
   const template = await findTemplateCall({ templateId, packageName, server: selectedServerNode });
   if (!template) {
     console.error(`[Purchase Flow] Error: Provisioning template not found for package '${packageName}' (Template ID: '${templateId}').`);
-    throw new Error(`Provisioning template not found for package '${packageName || templateId}'.`);
+    const tplErr: any = new Error(`Provisioning template not found for package '${packageName || templateId}'.`);
+    tplErr.beforeExternalWrite = true;
+    tplErr.xuiUncertain = false;
+    throw tplErr;
   }
 
   console.log('[Purchase Flow] Selected template ID:', template.id);
@@ -4700,14 +5969,20 @@ export const provisionOrderClient = async (
   if (rawInboundId === undefined || rawInboundId === null || rawInboundId === '') {
     const errorMsg = `Provisioning template '${template.id}' for package '${packageName}' is missing 'inbound_id'.`;
     console.error(`[Purchase Flow] Error: ${errorMsg}`);
-    throw new Error(errorMsg);
+    const ibMissingErr: any = new Error(errorMsg);
+    ibMissingErr.beforeExternalWrite = true;
+    ibMissingErr.xuiUncertain = false;
+    throw ibMissingErr;
   }
 
   const inboundId = Number(rawInboundId);
   if (isNaN(inboundId) || inboundId <= 0) {
     const errorMsg = `Provisioning template '${template.id}' for package '${packageName}' has invalid inbound_id '${rawInboundId}'.`;
     console.error(`[Purchase Flow] Error: ${errorMsg}`);
-    throw new Error(errorMsg);
+    const ibInvalidErr: any = new Error(errorMsg);
+    ibInvalidErr.beforeExternalWrite = true;
+    ibInvalidErr.xuiUncertain = false;
+    throw ibInvalidErr;
   }
 
   console.log(`[Provisioning Audit] Template inbound_id validated: ${inboundId}`);
@@ -4727,7 +6002,7 @@ export const provisionOrderClient = async (
   const isValidUuid = (val: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val || '');
   const validUserId = isValidUuid(customerId) ? customerId : (isValidUuid(order.customer_id) ? order.customer_id : null);
 
-  const isTrialOrder = !!(extra.is_trial || extra.isTrial || extra.paymentMethod === 'Free Trial' || extra.duration === '1 Day' || String(order.order_id || '').startsWith('TRIAL-'));
+  const isTrialOrder = isTrialOrderEarly;
 
   // 1. Check if the customer already has an existing trial configuration in database
   let existingTrialConfig: any = null;
@@ -4866,9 +6141,33 @@ export const provisionOrderClient = async (
 
   // Duration & Traffic calculations based on loaded template profiles (supports 1 Month, 3 Months, 6 Months, 12 Months)
   const duration = extra.duration || (extra.duration_months ? `${extra.duration_months} Months` : '1 Month');
-  const existingExpiryCandidateMs =
-    Number(existingClient?.expiryTime || 0) ||
-    (existingAcc?.expiry_date ? new Date(existingAcc.expiry_date).getTime() : 0);
+  let existingExpiryCandidateMs = 0;
+  if (isExtendingExistingAccount || isTrialOrder) {
+    if (
+      existingClient?.expiryTime !== undefined &&
+      existingClient?.expiryTime !== null &&
+      String(existingClient.expiryTime).trim() !== ''
+    ) {
+      existingExpiryCandidateMs = normalizeAuthoritativeExpiryMs(existingClient.expiryTime, {
+        allowZero: true,
+        context: 'provisionOrderClient existing panel client expiryTime',
+      });
+    } else if (
+      existingAcc?.expiry_time !== undefined &&
+      existingAcc?.expiry_time !== null &&
+      String(existingAcc.expiry_time).trim() !== ''
+    ) {
+      existingExpiryCandidateMs = normalizeAuthoritativeExpiryMs(existingAcc.expiry_time, {
+        allowZero: true,
+        context: 'provisionOrderClient existing vpn_accounts expiry_time',
+      });
+    } else if (existingAcc?.expiry_date) {
+      existingExpiryCandidateMs = normalizeAuthoritativeExpiryMs(existingAcc.expiry_date, {
+        allowZero: true,
+        context: 'provisionOrderClient existing vpn_accounts expiry_date',
+      });
+    }
+  }
 
   const durationCalc = calculateOrderDurationAndExpiry({
     duration,
@@ -4882,26 +6181,19 @@ export const provisionOrderClient = async (
   let days = durationCalc.days;
   let expiryMs = durationCalc.expiryMs;
 
-  let totalBytes = 0;
-  const packageTypeKey = extra.packageType || extra.type || '';
-  if (template.traffic_profiles && template.traffic_profiles[packageTypeKey] !== undefined) {
-    const gbVal = Number(template.traffic_profiles[packageTypeKey]);
-    totalBytes = gbVal > 0 ? gbVal * 1024 * 1024 * 1024 : 0;
-  } else if (template.traffic_profiles && template.traffic_profiles['100GB'] !== undefined && String(packageTypeKey).includes('100')) {
-    const gbVal = Number(template.traffic_profiles['100GB']);
-    totalBytes = gbVal > 0 ? gbVal * 1024 * 1024 * 1024 : 0;
-  } else {
-    const combinedPlanStr = `${extra.packageType || ''} ${packageName || ''} ${extra.plan || ''} ${extra.traffic || ''}`.toLowerCase();
-    if (combinedPlanStr.includes('100gb') || combinedPlanStr.includes('100 gb') || combinedPlanStr.includes('100')) {
-      totalBytes = 100 * 1024 * 1024 * 1024;
-    }
-  }
+  const resolvedOrderQuota = resolveAuthoritativeOrderProvisioningQuota({
+    order,
+    extra,
+    packageName,
+    durationMonths: durationCalc.durationMonths,
+    isTrialOrder,
+    templateTrafficProfileName: template.traffic_profile || template.traffic || null,
+    templateDefaultDataLimitGb: template.default_data_limit_gb ?? null,
+    requireSignatureForVerified: true,
+  });
+  let totalBytes = resolvedOrderQuota.totalBytes;
 
-  // Scale limited traffic allowance by multi-month duration (e.g. 3 Months or 6 Months) and preserve existing traffic when extending
-  if (totalBytes > 0 && durationCalc.durationMonths > 1) {
-    totalBytes = totalBytes * durationCalc.durationMonths;
-  }
-  if (isExtendingExistingAccount && totalBytes > 0 && existingClient?.totalGB) {
+  if (!isTrialOrder && isExtendingExistingAccount && totalBytes > 0 && existingClient?.totalGB) {
     totalBytes = Number(existingClient.totalGB) + totalBytes;
   }
 
@@ -4910,7 +6202,16 @@ export const provisionOrderClient = async (
     days = 1;
     totalBytes = 1 * 1024 * 1024 * 1024; // 1 GB
     expiryMs = Date.now() + (1 * 24 * 60 * 60 * 1000);
+    // Guarantee granted_expiry_ms is strictly distinguishable from previous_expiry_ms when extending an existing trial client
+    if (existingExpiryCandidateMs > 0 && Math.abs(expiryMs - existingExpiryCandidateMs) < 2000) {
+      expiryMs = existingExpiryCandidateMs + 2000;
+    }
   }
+
+  expiryMs = normalizeAuthoritativeExpiryMs(expiryMs, {
+    allowZero: false,
+    context: 'provisionOrderClient pre-write expiryMs',
+  });
 
   // Determine UUID and subId:
   // For extending an existing account, re-provisioning an existing order (or recovering a lost 3X-UI response via priorIntendedUuid), or updating a trial: preserve existing UUID & subId
@@ -4935,6 +6236,7 @@ export const provisionOrderClient = async (
     uuid = crypto.randomUUID();
     subId = crypto.randomBytes(12).toString('hex');
   }
+  currentTrialUuidForCleanup = uuid;
 
   // Resolve accountEmail early so pre-persisted entitlement ledger record is complete
   let accountEmail = (order.email || extra.email || extra.user_email || extra.customerEmail || '').trim();
@@ -4966,8 +6268,8 @@ export const provisionOrderClient = async (
     package_name: packageName,
     duration_months: durationCalc.durationMonths,
     previous_expiry_ms: existingExpiryCandidateMs > 0 ? existingExpiryCandidateMs : 0,
-    previous_total_bytes: isExtendingExistingAccount && existingClient?.totalGB ? Number(existingClient.totalGB) : 0,
-    previous_was_unlimited: isExtendingExistingAccount ? Number(existingClient?.totalGB || 0) === 0 : false,
+    previous_total_bytes: existingClient?.totalGB !== undefined && existingClient?.totalGB !== null ? Number(existingClient.totalGB) : 0,
+    previous_was_unlimited: existingClient ? Number(existingClient.totalGB || 0) === 0 : false,
     previous_enable: existingClient ? existingClient.enable !== false : true,
     previous_status: existingAcc?.status || 'active',
     added_duration_months: durationCalc.durationMonths,
@@ -4999,8 +6301,12 @@ export const provisionOrderClient = async (
       grantWriteErr = error;
       if (insertedGrant?.id) {
         authoritativeGrantId = insertedGrant.id;
+        authoritativeGrantIdForCleanup = insertedGrant.id;
         if (isProvisionalActivation && !priorGrantExisted) {
           newlyInsertedProvisionalGrantId = insertedGrant.id;
+        }
+        if (isTrialOrder && !priorGrantExisted) {
+          newlyInsertedTrialGrantId = insertedGrant.id;
         }
       }
     }
@@ -5125,10 +6431,16 @@ export const provisionOrderClient = async (
       updated_at: prePersistNowIso,
     })
     .eq('id', order.id);
-  if (preOrderUuidErr && isProvisionalActivation) {
-    throw new Error(`Failed to pre-persist client_uuid on orders before 3X-UI call: ${preOrderUuidErr.message}`);
+  if (preOrderUuidErr && (isProvisionalActivation || isTrialOrder)) {
+    const preUuidErr: any = new Error(
+      `Failed to pre-persist client_uuid on orders before 3X-UI call: ${preOrderUuidErr.message}`
+    );
+    preUuidErr.statusCode = 503;
+    preUuidErr.beforeExternalWrite = true;
+    preUuidErr.xuiUncertain = false;
+    throw preUuidErr;
   }
-  if (!preOrderUuidErr && isProvisionalActivation && !priorOrderHadUuid) {
+  if (!preOrderUuidErr && (isProvisionalActivation || isTrialOrder) && !priorOrderHadUuid) {
     prePersistedOrderUuid = uuid;
   }
 
@@ -5220,6 +6532,7 @@ export const provisionOrderClient = async (
   console.log('=== [PURCHASE FLOW LOGGING END] ===');
 
   let skipMsg = '';
+  let verifiedPanelClientEnable: boolean | undefined;
 
   // Step 2: Provision client INSIDE per-inbound durable write lock (serializes GET -> modify clients[] -> POST -> read-back)
   console.log(`[3X-UI Provisioning] Provisioning client for inbound ${inboundId} under per-inbound write lock...`);
@@ -5236,21 +6549,45 @@ export const provisionOrderClient = async (
     async (assertInboundLockStillHeld) => {
       // Fetch fresh target inbound INSIDE the inbound lock
       let targetInboundObj: any = null;
+      let preReadPanelErr: any = null;
       try {
         const getRes = await requestApiCall<any>(`/panel/api/inbounds/get/${inboundId}`, 'GET');
         targetInboundObj = getRes?.obj || getRes;
       } catch (getErr: any) {
+        preReadPanelErr = getErr;
         console.warn(`[3X-UI Provisioning] GET /panel/api/inbounds/get/${inboundId} notice:`, getErr?.message || getErr);
       }
 
       if (!targetInboundObj || typeof targetInboundObj !== 'object' || !targetInboundObj.id) {
         console.log(`[3X-UI Provisioning] Falling back to getInbounds(true) list to find inbound ${inboundId}`);
-        const allInboundsList = await getInboundsCall(true);
-        targetInboundObj = allInboundsList.find((ib: any) => Number(ib.id) === Number(inboundId));
+        try {
+          const allInboundsList = await getInboundsCall(true);
+          targetInboundObj = allInboundsList.find((ib: any) => Number(ib.id) === Number(inboundId));
+        } catch (listErr: any) {
+          preReadPanelErr = listErr;
+          if (!priorOrderHadUncertainState && listErr && typeof listErr === 'object') {
+            if (listErr.beforeExternalWrite === undefined) listErr.beforeExternalWrite = true;
+            if (listErr.xuiUncertain === undefined) listErr.xuiUncertain = false;
+          }
+          throw listErr;
+        }
       }
 
       if (!targetInboundObj) {
-        throw new Error(`Target inbound with ID ${inboundId} not found on 3X-UI panel.`);
+        const notFoundIbErr: any = new Error(
+          preReadPanelErr
+            ? `Target inbound with ID ${inboundId} not found on 3X-UI panel (${preReadPanelErr?.message || String(preReadPanelErr)}).`
+            : `Target inbound with ID ${inboundId} not found on 3X-UI panel.`
+        );
+        if (preReadPanelErr) {
+          notFoundIbErr.statusCode = 503;
+          notFoundIbErr.code = preReadPanelErr.code || 'PANEL_UNAVAILABLE';
+        }
+        if (!priorOrderHadUncertainState) {
+          notFoundIbErr.beforeExternalWrite = true;
+          notFoundIbErr.xuiUncertain = false;
+        }
+        throw notFoundIbErr;
       }
 
       // Parse inbound.settings.clients
@@ -5286,19 +6623,64 @@ export const provisionOrderClient = async (
       // Stale / interrupted provisioning reconciliation:
       // If a pre-persisted client UUID for this new order ALREADY exists and is enabled on 3X-UI,
       // adopt the live 3X-UI client directly without issuing a duplicate update write.
+      // For trial orders, ONLY adopt when the exact expected entitlement state is already reflected
+      // (so a pre-existing Trial #1 client is never mistakenly adopted for a Trial #2 extension).
+      const trialPrevExpiryMs = Number(
+        existingGrantRow?.previous_expiry_ms ||
+          (existingAcc?.expiry_date ? new Date(existingAcc.expiry_date).getTime() : 0) ||
+          0
+      );
+      const trialEntitlementAlreadyApplied =
+        isTrialOrder &&
+        matchedExistingClient?.enable !== false &&
+        Number(matchedExistingClient?.totalGB || 0) === totalBytes &&
+        (existingGrantRow?.granted_expiry_ms
+          ? Math.abs(Number(matchedExistingClient?.expiryTime || 0) - Number(existingGrantRow.granted_expiry_ms)) <= 1000 &&
+            (trialPrevExpiryMs <= 0 || Number(matchedExistingClient?.expiryTime || 0) !== trialPrevExpiryMs)
+          : !existingAcc && !existingTrialConfig);
+
       if (
         existingIndex >= 0 &&
         Boolean(priorIntendedUuid) &&
         !isExtendingExistingAccount &&
-        !isTrialOrder &&
+        (!isTrialOrder || trialEntitlementAlreadyApplied) &&
         matchedExistingClient?.enable !== false
       ) {
+        if (typeof matchedExistingClient?.enable !== 'boolean') {
+          const unknownEnableErr: any = new Error(
+            `Existing live 3X-UI client ${uuid} on inbound ${inboundId} is missing an explicit boolean enable state; refusing to assume active. Manual reconciliation required.`
+          );
+          unknownEnableErr.statusCode = 409;
+          unknownEnableErr.code = 'RECONCILIATION_REQUIRED';
+          unknownEnableErr.beforeExternalWrite = false;
+          unknownEnableErr.xuiUncertain = true;
+          unknownEnableErr.markLockUncertain = true;
+          throw unknownEnableErr;
+        }
+        let adoptedExpiryMs: number;
+        try {
+          adoptedExpiryMs = normalizeAuthoritativeExpiryMs(matchedExistingClient?.expiryTime, {
+            allowZero: false,
+            context: 'reconciled existing 3X-UI client expiryTime',
+          });
+        } catch (expAdoptErr: any) {
+          const reconExpErr: any = new Error(
+            `Existing live 3X-UI client ${uuid} on inbound ${inboundId} has invalid expiryTime (${String(matchedExistingClient?.expiryTime)}): ${expAdoptErr?.message || expAdoptErr}`
+          );
+          reconExpErr.statusCode = 409;
+          reconExpErr.code = 'RECONCILIATION_REQUIRED';
+          reconExpErr.beforeExternalWrite = false;
+          reconExpErr.xuiUncertain = true;
+          reconExpErr.markLockUncertain = true;
+          throw reconExpErr;
+        }
         console.log(
           `[3X-UI Provisioning] Reconciled existing live 3X-UI client ${uuid} on inbound ${inboundId} (staleLockRecovered=${staleLockRecovered}). Adopting without duplicate 3X-UI write.`
         );
+        verifiedPanelClientEnable = matchedExistingClient.enable;
         if (matchedExistingClient?.subId) subId = String(matchedExistingClient.subId);
         if (matchedExistingClient?.email) remark = String(matchedExistingClient.email);
-        if (Number(matchedExistingClient?.expiryTime || 0) > 0) expiryMs = Number(matchedExistingClient.expiryTime);
+        expiryMs = adoptedExpiryMs;
         if (matchedExistingClient?.totalGB !== undefined) totalBytes = Number(matchedExistingClient.totalGB);
         externalXuiWritePhaseEntered = true;
         xuiWriteConfirmed = true;
@@ -5448,6 +6830,12 @@ export const provisionOrderClient = async (
         if (apiErr?.xuiExplicitRejection === true || isHttp400Or422Error(apiErr)) {
           explicitPanelErr = apiErr;
         } else {
+          if (apiErr && typeof apiErr === 'object' && apiErr.beforeExternalWrite !== true) {
+            apiErr.beforeExternalWrite = false;
+            if (apiErr.xuiUncertain === undefined) apiErr.xuiUncertain = true;
+            if (apiErr.markLockUncertain === undefined) apiErr.markLockUncertain = true;
+            if (!apiErr.code) apiErr.code = 'RECONCILIATION_REQUIRED';
+          }
           throw apiErr;
         }
       }
@@ -5506,36 +6894,121 @@ export const provisionOrderClient = async (
         throw reconErr;
       }
 
-      const afterInboundObj = await readInboundStateAfterProvision();
+      try {
+        const afterInboundObj = await readInboundStateAfterProvision();
 
-      let afterSettingsObj: any = {};
-      if (afterInboundObj) {
-        if (typeof afterInboundObj.settings === 'string') {
-          try {
-            afterSettingsObj = JSON.parse(afterInboundObj.settings);
-          } catch (_e) {
-            afterSettingsObj = { clients: [] };
+        let afterSettingsObj: any = null;
+        if (afterInboundObj) {
+          if (typeof afterInboundObj.settings === 'string') {
+            try {
+              afterSettingsObj = JSON.parse(afterInboundObj.settings);
+            } catch (_e) {
+              afterSettingsObj = null;
+            }
+          } else if (afterInboundObj.settings && typeof afterInboundObj.settings === 'object') {
+            afterSettingsObj = afterInboundObj.settings;
           }
-        } else if (afterInboundObj.settings && typeof afterInboundObj.settings === 'object') {
-          afterSettingsObj = afterInboundObj.settings;
         }
-      }
 
-      const afterClients: any[] = Array.isArray(afterSettingsObj.clients) ? afterSettingsObj.clients : [];
+        const hasValidAfterClients = Boolean(afterSettingsObj && Array.isArray(afterSettingsObj.clients));
+        const afterClients: any[] = hasValidAfterClients ? afterSettingsObj.clients : [];
 
-      const foundClient = afterClients.find((c: any) =>
-        (c.id && String(c.id).trim().toLowerCase() === String(uuid).trim().toLowerCase()) ||
-        (c.email && String(c.email).trim().toLowerCase() === String(remark).trim().toLowerCase())
-      );
+        const foundClient = afterClients.find((c: any) =>
+          (c.id && String(c.id).trim().toLowerCase() === String(uuid).trim().toLowerCase()) ||
+          (c.email && String(c.email).trim().toLowerCase() === String(remark).trim().toLowerCase())
+        );
 
-      // Immediately read back the created client from 3X-UI to verify persistence and exact UUID
-      const readBackClient = await getClientByEmailCall(remark);
-      if (readBackClient && readBackClient.uuid && String(readBackClient.uuid).trim().toLowerCase() === String(uuid).trim().toLowerCase()) {
-        uuid = readBackClient.uuid;
-        if (readBackClient.subId) subId = readBackClient.subId;
-      } else if (!foundClient) {
-        console.error(`[3X-UI Provisioning] Verification failed: client '${remark}' (UUID: ${uuid}) was not persisted in inbound ${inboundId}. Aborting order completion.`);
-        throw new Error(`3X-UI panel update did not persist client configuration on inbound ${inboundId}. Order was not marked completed.`);
+        // Immediately read back the created client from 3X-UI to verify persistence and exact UUID
+        const readBackClient = await getClientByEmailCall(remark);
+        if (readBackClient && readBackClient.uuid && String(readBackClient.uuid).trim().toLowerCase() === String(uuid).trim().toLowerCase()) {
+          uuid = readBackClient.uuid;
+          if (readBackClient.subId) subId = readBackClient.subId;
+        } else if (!foundClient || !hasValidAfterClients) {
+          console.error(`[3X-UI Provisioning] Verification failed: client '${remark}' (UUID: ${uuid}) was not confirmed persisted in inbound ${inboundId}.`);
+          const persistErr: any = new Error(`3X-UI panel update did not persist client configuration on inbound ${inboundId}. Order was not marked completed.`);
+          persistErr.statusCode = 409;
+          persistErr.code = 'RECONCILIATION_REQUIRED';
+          persistErr.beforeExternalWrite = false;
+          persistErr.xuiUncertain = true;
+          persistErr.markLockUncertain = true;
+          throw persistErr;
+        }
+
+        // For updated/extended trial clients, also confirm the live inbound record reflects the newly applied entitlement (not just stale Trial #1 state)
+        if (isTrialOrder && foundClient && preUpdateClientSnapshot) {
+          const liveUpdatedExpiry = Number(foundClient.expiryTime || 0);
+          const preSnapshotExpiry = Number(preUpdateClientSnapshot.expiryTime || 0);
+          const matchesNewTrialState =
+            foundClient.enable !== false &&
+            Number(foundClient.totalGB || 0) === totalBytes &&
+            Math.abs(liveUpdatedExpiry - expiryMs) <= 1000 &&
+            (preSnapshotExpiry <= 0 || expiryMs === preSnapshotExpiry || liveUpdatedExpiry !== preSnapshotExpiry);
+          if (!matchesNewTrialState) {
+            const staleExtErr: any = new Error(
+              `3X-UI panel verification could not confirm updated trial entitlement for client '${remark}' (UUID: ${uuid}) on inbound ${inboundId}.`
+            );
+            staleExtErr.statusCode = 409;
+            staleExtErr.code = 'RECONCILIATION_REQUIRED';
+            staleExtErr.beforeExternalWrite = false;
+            staleExtErr.xuiUncertain = true;
+            staleExtErr.markLockUncertain = true;
+            throw staleExtErr;
+          }
+        }
+
+        const livePanelEnableCandidate =
+          typeof foundClient?.enable === 'boolean'
+            ? foundClient.enable
+            : typeof (readBackClient as any)?.enable === 'boolean'
+              ? (readBackClient as any).enable
+              : typeof (readBackClient as any)?.enableStatus === 'boolean'
+                ? (readBackClient as any).enableStatus
+                : undefined;
+        if (typeof livePanelEnableCandidate !== 'boolean') {
+          const unknownEnableErr: any = new Error(
+            `Read-back verification failed for client '${remark}' (UUID: ${uuid}) on inbound ${inboundId}: 3X-UI omitted explicit boolean enable state; holding for manual reconciliation.`
+          );
+          unknownEnableErr.statusCode = 409;
+          unknownEnableErr.code = 'RECONCILIATION_REQUIRED';
+          unknownEnableErr.beforeExternalWrite = false;
+          unknownEnableErr.xuiUncertain = true;
+          unknownEnableErr.markLockUncertain = true;
+          throw unknownEnableErr;
+        }
+        verifiedPanelClientEnable = livePanelEnableCandidate;
+
+        const rawReadBackExpiry =
+          foundClient?.expiryTime !== undefined && foundClient?.expiryTime !== null
+            ? foundClient.expiryTime
+            : (readBackClient as any)?.expiryTime;
+        if (rawReadBackExpiry !== undefined && rawReadBackExpiry !== null) {
+          try {
+            const verifiedReadBackExpiry = normalizeAuthoritativeExpiryMs(rawReadBackExpiry, {
+              allowZero: false,
+              context: 'read-back panel expiryTime',
+            });
+            expiryMs = verifiedReadBackExpiry;
+          } catch (rbExpErr: any) {
+            const reconRbErr: any = new Error(
+              `Read-back verification failed for client '${remark}' (UUID: ${uuid}): invalid panel expiryTime (${String(rawReadBackExpiry)}).`
+            );
+            reconRbErr.statusCode = 409;
+            reconRbErr.code = 'RECONCILIATION_REQUIRED';
+            reconRbErr.beforeExternalWrite = false;
+            reconRbErr.xuiUncertain = true;
+            reconRbErr.markLockUncertain = true;
+            throw reconRbErr;
+          }
+        }
+      } catch (postVerifyErr: any) {
+        if (postVerifyErr && typeof postVerifyErr === 'object' && postVerifyErr.xuiUncertain !== false && postVerifyErr.beforeExternalWrite !== true) {
+          postVerifyErr.beforeExternalWrite = false;
+          postVerifyErr.xuiUncertain = true;
+          postVerifyErr.markLockUncertain = true;
+          if (!postVerifyErr.code) postVerifyErr.code = 'RECONCILIATION_REQUIRED';
+          if (!postVerifyErr.statusCode || postVerifyErr.statusCode < 400) postVerifyErr.statusCode = 409;
+        }
+        throw postVerifyErr;
       }
 
       xuiWriteConfirmed = true;
@@ -5554,6 +7027,25 @@ export const provisionOrderClient = async (
   // Step 4: Upsert vpn_accounts
   let vpnAccountId = '';
 
+  if (typeof verifiedPanelClientEnable !== 'boolean') {
+    const unknownStateErr: any = new Error(
+      `Refusing DB finalization for client ${uuid} on order ${order.id}: panel enable state is unknown.`
+    );
+    unknownStateErr.statusCode = 409;
+    unknownStateErr.code = 'RECONCILIATION_REQUIRED';
+    unknownStateErr.beforeExternalWrite = false;
+    unknownStateErr.xuiUncertain = true;
+    unknownStateErr.markLockUncertain = true;
+    throw unknownStateErr;
+  }
+
+  const normalizedExpiryMs = normalizeAuthoritativeExpiryMs(expiryMs, {
+    allowZero: false,
+    context: 'provisionOrderClient vpn_accounts expiry_time',
+  });
+  const normalizedExpiryIso = new Date(normalizedExpiryMs).toISOString();
+  const normalizedStatus = verifiedPanelClientEnable ? 'active' : 'disabled';
+
   const accPayload: any = {
     user_id: validUserId,
     order_id: order.id,
@@ -5561,8 +7053,10 @@ export const provisionOrderClient = async (
     remark: remark,
     uuid: uuid,
     vless_url: vlessUrl,
-    expiry_date: new Date(expiryMs).toISOString(),
-    status: 'active',
+    expiry_time: normalizedExpiryMs,
+    expiry_date: normalizedExpiryIso,
+    status: normalizedStatus,
+    enable: verifiedPanelClientEnable,
     data_limit: isTrialOrder ? '1GB' : (totalBytes > 0 ? `${totalBytes / (1024 * 1024 * 1024)}GB` : 'Unlimited'),
     updated_at: new Date().toISOString()
   };
@@ -5579,8 +7073,17 @@ export const provisionOrderClient = async (
   if (existingAcc && existingAcc.id) {
     vpnAccountId = existingAcc.id;
     console.log('[vpn_accounts.update payload]:', JSON.stringify(accPayload, null, 2));
-    const { error } = await dbClient.from('vpn_accounts').update(accPayload).eq('id', existingAcc.id);
+    const { data: updatedAccRows, error } = await dbClient
+      .from('vpn_accounts')
+      .update(accPayload)
+      .eq('id', existingAcc.id)
+      .select('id');
     accErr = error;
+    if (!accErr && countAffectedDbRows(updatedAccRows) !== 1) {
+      throw new Error(
+        `Database update failed for table 'vpn_accounts': affected ${countAffectedDbRows(updatedAccRows)} row(s) for id=${existingAcc.id}; expected 1.`
+      );
+    }
   } else {
     const insertPayload = {
       ...accPayload,
@@ -5590,6 +7093,9 @@ export const provisionOrderClient = async (
     const { data: newAcc, error } = await dbClient.from('vpn_accounts').insert(insertPayload).select('id').maybeSingle();
     accErr = error;
     vpnAccountId = newAcc?.id || vpnAccountId;
+    if (!accErr && !newAcc?.id) {
+      throw new Error("Database insert failed for table 'vpn_accounts': no inserted row ID returned.");
+    }
   }
 
   if (accErr) {
@@ -5617,23 +7123,38 @@ export const provisionOrderClient = async (
     subscription_url: subscriptionUrl,
     vless_url: vlessUrl,
     inbound_id: inboundId,
-    expiry_date: new Date(expiryMs).toISOString(),
-    enabled: true,
-    status: 'active',
+    expiry_date: normalizedExpiryIso,
+    enabled: verifiedPanelClientEnable,
+    status: normalizedStatus,
     is_trial: isTrialOrder,
     data_limit: isTrialOrder ? '1GB' : (totalBytes > 0 ? `${totalBytes / (1024 * 1024 * 1024)}GB` : 'Unlimited')
   };
 
   let confErr: any = null;
   if (existingConfig && existingConfig.id) {
-    const { error } = await dbClient.from('vpn_configs').update(configPayload).eq('id', existingConfig.id);
+    const { data: cfgUpdRows, error } = await dbClient
+      .from('vpn_configs')
+      .update(configPayload)
+      .eq('id', existingConfig.id)
+      .select('id');
     confErr = error;
+    if (!confErr && countAffectedDbRows(cfgUpdRows) !== 1) {
+      throw new Error(
+        `Database update failed for table 'vpn_configs': affected ${countAffectedDbRows(cfgUpdRows)} row(s) for id=${existingConfig.id}; expected 1.`
+      );
+    }
   } else {
-    const { error } = await dbClient.from('vpn_configs').upsert({
-      ...configPayload,
-      created_at: new Date().toISOString()
-    });
+    const { data: cfgUpsRows, error } = await dbClient
+      .from('vpn_configs')
+      .upsert({
+        ...configPayload,
+        created_at: new Date().toISOString()
+      })
+      .select('id');
     confErr = error;
+    if (!confErr && countAffectedDbRows(cfgUpsRows) < 1) {
+      throw new Error("Database upsert failed for table 'vpn_configs': affected 0 rows.");
+    }
   }
 
   if (confErr) {
@@ -5666,23 +7187,33 @@ export const provisionOrderClient = async (
 
   if (grantTableAvailable) {
     let promoteErr: any = null;
+    let promotedRows: any = null;
     if (authoritativeGrantId) {
-      const { error } = await dbClient
+      const { data: gRows, error } = await dbClient
         .from('vpn_entitlement_grants')
         .update(grantUpdatePayload)
-        .eq('id', authoritativeGrantId);
+        .eq('id', authoritativeGrantId)
+        .select('id');
       promoteErr = error;
+      promotedRows = gRows;
     } else {
-      const { error } = await dbClient
+      const { data: gRows, error } = await dbClient
         .from('vpn_entitlement_grants')
         .update(grantUpdatePayload)
         .eq('grant_type', 'new_order')
-        .eq('source_id', String(order.id));
+        .eq('source_id', String(order.id))
+        .select('id');
       promoteErr = error;
+      promotedRows = gRows;
     }
 
     if (promoteErr) {
       throw new Error(`Failed to finalize authoritative vpn_entitlement_grants record: ${promoteErr.message || JSON.stringify(promoteErr)}`);
+    }
+    if (countAffectedDbRows(promotedRows) < 1) {
+      throw new Error(
+        `Failed to finalize authoritative vpn_entitlement_grants record: affected 0 rows for order ${order.id}.`
+      );
     }
   }
 
@@ -5695,16 +7226,25 @@ export const provisionOrderClient = async (
     client_uuid: uuid,
     vless_url: vlessUrl,
     subscription_url: subscriptionUrl,
-    expiry_date: new Date(expiryMs).toISOString(),
+    expiry_date: normalizedExpiryIso,
     is_trial: isTrialOrder,
     activated_at: nowIso,
     updated_at: nowIso
   };
 
-  let { error: orderUpdateErr } = await dbClient.from('orders').update(ordersPayload).eq('id', order.id);
+  let { data: orderUpdateRows, error: orderUpdateErr } = await dbClient
+    .from('orders')
+    .update(ordersPayload)
+    .eq('id', order.id)
+    .select('id');
   if (orderUpdateErr && String(orderUpdateErr.message || '').includes('provisioning_status') && !isProvisionalActivation) {
     const { provisioning_status: _omitted, ...fallbackOrdersPayload } = ordersPayload;
-    const retryRes = await dbClient.from('orders').update(fallbackOrdersPayload).eq('id', order.id);
+    const retryRes = await dbClient
+      .from('orders')
+      .update(fallbackOrdersPayload)
+      .eq('id', order.id)
+      .select('id');
+    orderUpdateRows = retryRes.data;
     orderUpdateErr = retryRes.error;
   }
 
@@ -5712,6 +7252,12 @@ export const provisionOrderClient = async (
     console.error("[3X-UI Provisioning DB] Error updating table 'orders':", orderUpdateErr);
     throw new Error(`Database update failed for table 'orders': ${orderUpdateErr.message || JSON.stringify(orderUpdateErr)}`);
   }
+  if (countAffectedDbRows(orderUpdateRows) !== 1) {
+    throw new Error(
+      `Database update failed for table 'orders': affected ${countAffectedDbRows(orderUpdateRows)} row(s) for id=${order.id}; expected 1.`
+    );
+  }
+  dbFinalized = true;
 
   if (isProvisionalActivation) {
     if (!options?.skipSideEffects) {
@@ -5741,7 +7287,7 @@ export const provisionOrderClient = async (
         metadata: {
           provisional: true,
           inboundId,
-          expiryDate: new Date(expiryMs).toISOString(),
+          expiryDate: normalizedExpiryIso,
         },
       });
       ownsDurableLock = false;
@@ -5755,7 +7301,7 @@ export const provisionOrderClient = async (
       uuid,
       vlessUrl,
       subscriptionUrl,
-      expiryDate: new Date(expiryMs).toISOString(),
+      expiryDate: normalizedExpiryIso,
       vpnAccountId,
     };
   }
@@ -5885,6 +7431,8 @@ export const provisionOrderClient = async (
     ownsDurableLock = false;
   }
 
+  dbFinalized = true;
+
   return {
     success: true,
     message: skipMsg || 'VPN client provisioned and order completed successfully',
@@ -5898,17 +7446,19 @@ export const provisionOrderClient = async (
     const isUncertainOutcome = Boolean(
       err?.xuiUncertain === true ||
       err?.markLockUncertain === true ||
+      (xuiWriteConfirmed && !dbFinalized) ||
       (xuiWriteAttempted &&
         !xuiWriteConfirmed &&
         err?.beforeExternalWrite !== true &&
         err?.xuiUncertain !== false)
     );
 
-    // Safe cleanup / uncertain preservation for a newly pre-persisted provisional new_order grant:
-    // 1. NEVER delete an existing grant belonging to another request/attempt (only newlyInsertedProvisionalGrantId).
-    // 2. NEVER rely solely on err.beforeExternalWrite — positively establish absence of external 3X-UI writes.
-    // 3. Verify active order lock ownership before mutating/cleaning up any DB rows so an expired worker cannot interfere.
-    if (isProvisionalActivation && newlyInsertedProvisionalGrantId && targetOrderIdForCleanup) {
+    const hasTrackedOrderCleanup = Boolean(
+      targetOrderIdForCleanup &&
+      ((isProvisionalActivation && newlyInsertedProvisionalGrantId) || isTrialOrderAttempt)
+    );
+
+    if (hasTrackedOrderCleanup && targetOrderIdForCleanup) {
       const canMutateOwnedOrderRows =
         ownsDurableLock && durableOperationKey && acquiredLockOwnerId
           ? await renewDurableProvisioningOperationLock({
@@ -5928,78 +7478,142 @@ export const provisionOrderClient = async (
           err?.xuiUncertain !== true &&
           err?.markLockUncertain !== true &&
           !priorGrantExisted &&
-          !priorOrderHadUuid;
+          !priorOrderHadUuid &&
+          !priorOrderHadUncertainState;
 
         if (positivelyNoExternalWrite) {
-          try {
-            const { error: cleanupGrantErr } = await dbClient
-              .from('vpn_entitlement_grants')
-              .delete()
-              .eq('id', newlyInsertedProvisionalGrantId)
-              .eq('grant_type', 'new_order')
-              .eq('source_id', targetOrderIdForCleanup)
-              .eq('provisional', true)
-              .eq('status', 'provisioning');
+          const cleanupGrantId = newlyInsertedProvisionalGrantId || newlyInsertedTrialGrantId;
+          if (cleanupGrantId) {
+            try {
+              let cleanupQuery = dbClient
+                .from('vpn_entitlement_grants')
+                .delete()
+                .eq('id', cleanupGrantId)
+                .eq('grant_type', 'new_order')
+                .eq('source_id', targetOrderIdForCleanup)
+                .eq('status', 'provisioning');
+              if (isProvisionalActivation) {
+                cleanupQuery = cleanupQuery.eq('provisional', true);
+              }
+              const { error: cleanupGrantErr } = await cleanupQuery;
 
-            if (cleanupGrantErr) {
+              if (cleanupGrantErr) {
+                console.error(
+                  `[3X-UI Provisioning] Failed to clean up pre-external-write grant ${cleanupGrantId}:`,
+                  cleanupGrantErr.message || cleanupGrantErr
+                );
+                if (isProvisionalActivation) {
+                  err.provisionalGrantCleanupFailed = true;
+                }
+              } else if (prePersistedOrderUuid) {
+                // Clear pre-persisted client_uuid ONLY while order is still untouched pending/provisioning without vless_url
+                try {
+                  let clrQuery = dbClient
+                    .from('orders')
+                    .update({
+                      client_uuid: null,
+                      updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', targetOrderIdForCleanup)
+                    .eq('client_uuid', prePersistedOrderUuid)
+                    .is('vless_url', null);
+                  if (isProvisionalActivation) {
+                    clrQuery = clrQuery.eq('provisioning_status', 'pending');
+                  } else {
+                    clrQuery = clrQuery.in('status', ['pending', 'provisioning']);
+                  }
+                  await clrQuery;
+                } catch (_ordClrErr) {
+                  // Non-fatal: grant cleanup already succeeded
+                }
+              }
+            } catch (cleanupEx: any) {
               console.error(
-                `[3X-UI Provisioning] Failed to clean up pre-external-write provisional grant ${newlyInsertedProvisionalGrantId}:`,
-                cleanupGrantErr.message || cleanupGrantErr
+                `[3X-UI Provisioning] Exception cleaning up pre-external-write grant ${cleanupGrantId}:`,
+                cleanupEx?.message || cleanupEx
               );
-              err.provisionalGrantCleanupFailed = true;
-            } else if (prePersistedOrderUuid) {
-              // Clear pre-persisted client_uuid ONLY while order is still untouched pending without vless_url
-              try {
-                await dbClient
-                  .from('orders')
-                  .update({
-                    client_uuid: null,
-                    updated_at: new Date().toISOString(),
-                  })
-                  .eq('id', targetOrderIdForCleanup)
-                  .eq('client_uuid', prePersistedOrderUuid)
-                  .eq('provisioning_status', 'pending')
-                  .is('vless_url', null);
-              } catch (_ordClrErr) {
-                // Non-fatal: grant cleanup already succeeded
+              if (isProvisionalActivation) {
+                err.provisionalGrantCleanupFailed = true;
               }
             }
-          } catch (cleanupEx: any) {
-            console.error(
-              `[3X-UI Provisioning] Exception cleaning up pre-external-write provisional grant ${newlyInsertedProvisionalGrantId}:`,
-              cleanupEx?.message || cleanupEx
-            );
-            err.provisionalGrantCleanupFailed = true;
           }
-        } else if (isUncertainOutcome || xuiWriteAttempted || externalXuiWritePhaseEntered) {
+        } else if (isUncertainOutcome || xuiWriteAttempted || externalXuiWritePhaseEntered || xuiWriteConfirmed) {
           // External 3X-UI write phase was entered or outcome is uncertain:
-          // NEVER delete the grant; transition still-'provisioning' grant & still-'pending' order to 'uncertain'
+          // NEVER delete the grant or clear client_uuid; transition grant & order to 'uncertain'
           // without overwriting already-'provisional' or 'completed' states.
           const errNowIso = new Date().toISOString();
           const errText = err?.message || String(err);
+          const grantIdToMark = newlyInsertedProvisionalGrantId || newlyInsertedTrialGrantId || authoritativeGrantIdForCleanup;
+          if (grantIdToMark) {
+            try {
+              await dbClient
+                .from('vpn_entitlement_grants')
+                .update({
+                  status: 'uncertain',
+                  last_error: errText,
+                  updated_at: errNowIso,
+                })
+                .eq('id', grantIdToMark)
+                .in('status', ['provisioning', 'uncertain']);
+            } catch (_gUncErr) {}
+          }
           try {
-            await dbClient
-              .from('vpn_entitlement_grants')
-              .update({
-                status: 'uncertain',
-                last_error: errText,
-                updated_at: errNowIso,
-              })
-              .eq('id', newlyInsertedProvisionalGrantId)
-              .eq('status', 'provisioning');
-          } catch (_gUncErr) {}
-          try {
-            await dbClient
-              .from('orders')
-              .update({
-                provisioning_status: 'uncertain',
-                updated_at: errNowIso,
-              })
-              .eq('id', targetOrderIdForCleanup)
-              .eq('provisioning_status', 'pending');
+            if (isProvisionalActivation) {
+              await dbClient
+                .from('orders')
+                .update({
+                  provisioning_status: 'uncertain',
+                  updated_at: errNowIso,
+                })
+                .eq('id', targetOrderIdForCleanup)
+                .eq('provisioning_status', 'pending');
+            } else {
+              await dbClient
+                .from('orders')
+                .update({
+                  provisioning_status: 'uncertain',
+                  ...(currentTrialUuidForCleanup ? { client_uuid: currentTrialUuidForCleanup } : {}),
+                  updated_at: errNowIso,
+                })
+                .eq('id', targetOrderIdForCleanup)
+                .in('status', ['pending', 'provisioning']);
+            }
           } catch (_oUncErr) {}
         }
       }
+    }
+
+    if (isUncertainOutcome && err && typeof err === 'object') {
+      err.beforeExternalWrite = false;
+      err.xuiUncertain = true;
+      err.markLockUncertain = true;
+      if (!err.code) err.code = 'RECONCILIATION_REQUIRED';
+      if (!err.statusCode || err.statusCode < 400) {
+        const msgLower = String(err.message || '').toLowerCase();
+        err.statusCode =
+          msgLower.includes('timeout') ||
+          msgLower.includes('network') ||
+          msgLower.includes('unavailable') ||
+          msgLower.includes('econn') ||
+          msgLower.includes('502') ||
+          msgLower.includes('503') ||
+          msgLower.includes('504')
+            ? 503
+            : 409;
+      }
+    } else if (
+      !xuiWriteAttempted &&
+      !externalXuiWritePhaseEntered &&
+      !xuiWriteConfirmed &&
+      !isUncertainOutcome &&
+      !priorOrderHadUncertainState &&
+      err &&
+      typeof err === 'object' &&
+      err.code !== 'OPERATION_IN_PROGRESS' &&
+      err.beforeExternalWrite === undefined
+    ) {
+      err.beforeExternalWrite = true;
+      if (err.xuiUncertain === undefined) err.xuiUncertain = false;
     }
 
     if (ownsDurableLock && durableOperationKey && acquiredLockOwnerId) {
@@ -6008,6 +7622,7 @@ export const provisionOrderClient = async (
         operationKey: durableOperationKey,
         lockOwnerId: acquiredLockOwnerId,
         status: isUncertainOutcome ? 'uncertain' : 'failed',
+        clientUuid: currentTrialUuidForCleanup || undefined,
         errorMessage: err?.message || String(err),
       });
       ownsDurableLock = false;
@@ -6020,6 +7635,794 @@ export const provisionOrderClient = async (
     }
   }
 };
+
+export interface ReconcileTrialOrderOptions {
+  dbClient?: any;
+  requestApiFn?: typeof requestApi;
+  findProvisioningTemplateFn?: typeof findProvisioningTemplate;
+  staleGraceSeconds?: number;
+}
+
+export interface TrialReconciliationResult {
+  outcome: 'reconciled_completed' | 'confirmed_absent' | 'uncertain' | 'not_trial';
+  orderId: string;
+  orderDocId: string;
+  clientUuid?: string | null;
+  inboundId?: number | null;
+  vlessUrl?: string | null;
+  subscriptionUrl?: string | null;
+  expiryDate?: string | null;
+  statusCode?: number;
+  code?: string;
+  error?: string;
+  xuiUncertain?: boolean;
+  markLockUncertain?: boolean;
+  beforeExternalWrite?: boolean;
+}
+
+/**
+ * Authoritatively reconciles an uncertain or stale trial provisioning order against live 3X-UI inbound state.
+ * - NEVER uses getClientByEmail, cached getInbounds, or missing vless_url as proof of absence.
+ * - Reconciles strictly by exact client_uuid, inbound_id, and expected 1GB / 1-Day entitlement state,
+ *   accounting for both newly created trial clients and existing trial clients being extended.
+ * - Only returns 'confirmed_absent' when live panel state positively proves neither the new client nor
+ *   the new extension entitlement was applied (while any pre-existing trial client remains intact/unchanged).
+ */
+export const reconcileTrialOrderProvisioning = async (
+  orderId: string,
+  options?: ReconcileTrialOrderOptions
+): Promise<TrialReconciliationResult> => {
+  const dbClient = options?.dbClient || supabaseAdmin;
+  const requestApiCall = options?.requestApiFn || requestApi;
+  const findTemplateCall = options?.findProvisioningTemplateFn || findProvisioningTemplate;
+
+  let { data: order } = await dbClient.from('orders').select('*').eq('id', orderId).maybeSingle();
+  if (!order) {
+    const { data: queryOrder } = await dbClient.from('orders').select('*').eq('order_id', orderId).maybeSingle();
+    order = queryOrder;
+  }
+
+  if (!order) {
+    return {
+      outcome: 'confirmed_absent',
+      orderId,
+      orderDocId: '',
+      beforeExternalWrite: true,
+      xuiUncertain: false,
+      error: `Trial order '${orderId}' not found.`,
+    };
+  }
+
+  let extra: any = {};
+  if (order.payment_method && typeof order.payment_method === 'string' && order.payment_method.startsWith('{')) {
+    try {
+      extra = JSON.parse(order.payment_method);
+    } catch {
+      extra = {};
+    }
+  }
+
+  const isTrialOrder = hasUntrustedOrExplicitTrialIndicators({ order, extra });
+  if (!isTrialOrder) {
+    return {
+      outcome: 'not_trial',
+      orderId: order.order_id || order.id,
+      orderDocId: order.id,
+      xuiUncertain: false,
+      beforeExternalWrite: true,
+    };
+  }
+
+  const canonicalKey = `order:${order.id}`;
+  const lockRes = await acquireDurableProvisioningOperationLock({
+    dbClient,
+    operationKey: canonicalKey,
+    operationType: 'auto_order',
+    targetId: String(order.id),
+    clientUuid: order.client_uuid || null,
+    metadata: {
+      orderId: order.order_id || order.id,
+      reconcileTrial: true,
+    },
+    requireDurableLock: true,
+    allowUncertainRecovery: true,
+    staleGraceSeconds: options?.staleGraceSeconds ?? 35,
+  });
+
+  if (!lockRes.acquired) {
+    const lockErr = buildDurableLockFailureError(lockRes, `Trial order '${order.order_id || order.id}'`);
+    return {
+      outcome: 'uncertain',
+      orderId: order.order_id || order.id,
+      orderDocId: order.id,
+      clientUuid: order.client_uuid || null,
+      statusCode: lockErr.statusCode || 409,
+      code: lockErr.code || 'RECONCILIATION_REQUIRED',
+      error: lockErr.message,
+      xuiUncertain: lockFailureIsUncertain(lockRes),
+      markLockUncertain: lockFailureIsUncertain(lockRes),
+      beforeExternalWrite: false,
+    };
+  }
+
+  let lockFinalized = false;
+  const finalizeLock = async (
+    status: 'completed' | 'failed' | 'uncertain',
+    clientUuidVal?: string | null,
+    errMsg?: string | null
+  ) => {
+    if (!lockRes.tableAvailable || lockFinalized) return;
+    lockFinalized = true;
+    await finalizeDurableProvisioningOperationLock({
+      dbClient,
+      operationKey: canonicalKey,
+      lockOwnerId: lockRes.lockOwnerId,
+      status,
+      clientUuid: clientUuidVal || null,
+      errorMessage: errMsg || null,
+    });
+  };
+
+  try {
+    // Re-read fresh order inside lock
+    const { data: freshOrder } = await dbClient.from('orders').select('*').eq('id', order.id).maybeSingle();
+    if (freshOrder) {
+      order = freshOrder;
+      if (order.payment_method && typeof order.payment_method === 'string' && order.payment_method.startsWith('{')) {
+        try {
+          extra = JSON.parse(order.payment_method);
+        } catch {}
+      }
+    }
+
+    const statusLower = String(order.status || '').trim().toLowerCase();
+    if ((statusLower === 'completed' || statusLower === 'active') && order.vless_url) {
+      await finalizeLock('completed', order.client_uuid || null);
+      return {
+        outcome: 'reconciled_completed',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        clientUuid: order.client_uuid || null,
+        vlessUrl: order.vless_url,
+        subscriptionUrl: order.subscription_url || order.vless_url,
+        expiryDate: order.expiry_date || null,
+        beforeExternalWrite: false,
+        xuiUncertain: false,
+      };
+    }
+
+    // Load authoritative grant ledger row inside lock
+    let grantRow: any = null;
+    try {
+      const { data: bySource } = await dbClient
+        .from('vpn_entitlement_grants')
+        .select('*')
+        .eq('grant_type', 'new_order')
+        .eq('source_id', String(order.id))
+        .maybeSingle();
+      grantRow = bySource;
+      if (!grantRow) {
+        const { data: byOrder } = await dbClient
+          .from('vpn_entitlement_grants')
+          .select('*')
+          .eq('order_id', order.id)
+          .maybeSingle();
+        grantRow = byOrder;
+      }
+    } catch {}
+
+    const templateId = extra.template_id || extra.templateId || order.template_id || order.templateId || '';
+    const packageName = extra.package_name || extra.packageName || extra.plan || extra.package || order.package_name || '';
+    const selectedServerNode = extra.server_node || extra.server || order.server || 'Singapore';
+    let template: any = null;
+    try {
+      template = await findTemplateCall({ templateId, packageName, server: selectedServerNode });
+    } catch {}
+
+    const rawInboundId =
+      grantRow?.inbound_id ??
+      (template?.inbound_id !== undefined && template?.inbound_id !== null ? template.inbound_id : template?.inboundId);
+    const inboundId = Number(rawInboundId);
+    if (!Number.isFinite(inboundId) || inboundId <= 0) {
+      await finalizeLock('uncertain', grantRow?.client_uuid || order.client_uuid || null, 'Unable to resolve inbound_id during trial reconciliation');
+      return {
+        outcome: 'uncertain',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        clientUuid: grantRow?.client_uuid || order.client_uuid || null,
+        statusCode: 409,
+        code: 'RECONCILIATION_REQUIRED',
+        error: 'Unable to resolve target inbound ID for trial reconciliation.',
+        xuiUncertain: true,
+        markLockUncertain: true,
+        beforeExternalWrite: false,
+      };
+    }
+
+    const validUserId = STRICT_UUID_PATTERN.test(String(order.customer_id || '').trim()) ? order.customer_id : null;
+    let existingTrialConfig: any = null;
+    let existingAcc: any = null;
+
+    const { data: accByOrder } = await dbClient.from('vpn_accounts').select('*').eq('order_id', order.id).maybeSingle();
+    if (accByOrder) existingAcc = accByOrder;
+
+    if (validUserId) {
+      const { data: trialCfg } = await dbClient
+        .from('vpn_configs')
+        .select('*')
+        .eq('customer_uid', validUserId)
+        .eq('is_trial', true)
+        .maybeSingle();
+      existingTrialConfig = trialCfg;
+      if (!existingAcc) {
+        const { data: trialAcc } = await dbClient
+          .from('vpn_accounts')
+          .select('*')
+          .eq('user_id', validUserId)
+          .eq('is_trial', true)
+          .maybeSingle();
+        existingAcc = trialAcc;
+      }
+    }
+
+    const clientUuid = String(
+      grantRow?.client_uuid || order.client_uuid || existingTrialConfig?.uuid || existingAcc?.uuid || ''
+    ).trim();
+
+    if (!clientUuid && !grantRow && String(order.provisioning_status || '').toLowerCase() !== 'uncertain') {
+      // Never reached pre-persistence before failing; verify live inbound still has no matching client for this order remark before releasing
+      const orderDisplayId = (order.order_id || order.id || '').trim();
+      const customerName = extra.configurationName || extra.customerName || extra.name || (order.email ? order.email.split('@')[0] : 'Customer');
+      const remarkFormat = template?.remark_template || template?.remarkFormat || '{{customerName}}';
+      const candidateRemark = formatClientRemark(remarkFormat, customerName, orderDisplayId);
+
+      let liveIb: any = null;
+      let liveClients: any[] | null = null;
+      try {
+        const ibRes = await requestApiCall<any>(`/panel/api/inbounds/get/${inboundId}`, 'GET');
+        liveIb = ibRes?.obj || ibRes;
+      } catch {
+        liveIb = null;
+      }
+      if (liveIb && typeof liveIb === 'object' && Number(liveIb.id) === inboundId) {
+        let parsedSettings: any = null;
+        if (typeof liveIb.settings === 'string') {
+          try { parsedSettings = JSON.parse(liveIb.settings); } catch { parsedSettings = null; }
+        } else if (liveIb.settings && typeof liveIb.settings === 'object') {
+          parsedSettings = liveIb.settings;
+        }
+        if (parsedSettings && Array.isArray(parsedSettings.clients)) {
+          liveClients = parsedSettings.clients;
+        }
+      }
+      if (!liveClients) {
+        await finalizeLock('uncertain', null, 'Panel unavailable or incomplete response while checking trial without client_uuid');
+        return {
+          outcome: 'uncertain',
+          orderId: order.order_id || order.id,
+          orderDocId: order.id,
+          inboundId,
+          statusCode: 503,
+          code: 'PANEL_UNAVAILABLE',
+          error: 'Unable to reach 3X-UI panel cleanly to reconcile trial reservation.',
+          xuiUncertain: true,
+          markLockUncertain: true,
+          beforeExternalWrite: false,
+        };
+      }
+      const matchByRemark = liveClients.find(
+        (c: any) => c.email && String(c.email).trim().toLowerCase() === candidateRemark.trim().toLowerCase()
+      );
+      if (matchByRemark) {
+        await finalizeLock('uncertain', matchByRemark.id || null, 'Matched unlinked trial remark on live panel');
+        return {
+          outcome: 'uncertain',
+          orderId: order.order_id || order.id,
+          orderDocId: order.id,
+          clientUuid: matchByRemark.id || null,
+          inboundId,
+          statusCode: 409,
+          code: 'RECONCILIATION_REQUIRED',
+          error: 'Found matching trial configuration on 3X-UI without persisted UUID; manual reconciliation required.',
+          xuiUncertain: true,
+          markLockUncertain: true,
+          beforeExternalWrite: false,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      await dbClient
+        .from('orders')
+        .update({ status: 'cancelled', payment_status: 'Failed', provisioning_status: 'failed', updated_at: nowIso })
+        .eq('id', order.id)
+        .in('status', ['pending', 'provisioning']);
+      await finalizeLock('failed', null, 'Confirmed pre-write absence on live inbound');
+      return {
+        outcome: 'confirmed_absent',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        inboundId,
+        beforeExternalWrite: true,
+        xuiUncertain: false,
+      };
+    }
+
+    // Read authoritative live inbound inside inbound lock (zero external 3X-UI writes)
+    let liveInbound: any = null;
+    try {
+      liveInbound = await withInboundWriteLock(
+        {
+          dbClient,
+          inboundId,
+          targetId: String(order.id),
+          clientUuid: clientUuid || null,
+          requireDurableLock: lockRes.tableAvailable,
+          allowUncertainRecovery: true,
+          noExternalXuiWrite: true,
+        },
+        async () => {
+          let ibObj: any = null;
+          let directErr: any = null;
+          try {
+            const getRes = await requestApiCall<any>(`/panel/api/inbounds/get/${inboundId}`, 'GET');
+            ibObj = getRes?.obj || getRes;
+          } catch (e: any) {
+            directErr = e;
+          }
+
+          if (!ibObj || typeof ibObj !== 'object' || Number(ibObj.id) !== inboundId) {
+            const directStatus = Number(directErr?.statusCode ?? directErr?.response?.status ?? 0);
+            if (!directErr || directStatus === 404 || directStatus === 405) {
+              const listRes = await requestApiCall<any>('/panel/api/inbounds/list', 'GET');
+              const list = Array.isArray(listRes) ? listRes : Array.isArray(listRes?.obj) ? listRes.obj : null;
+              if (Array.isArray(list)) {
+                ibObj = list.find((ib: any) => Number(ib.id) === inboundId) || null;
+              }
+            } else {
+              throw directErr;
+            }
+          }
+          return ibObj;
+        }
+      );
+    } catch (panelReadErr: any) {
+      await finalizeLock('uncertain', clientUuid || null, panelReadErr?.message || String(panelReadErr));
+      return {
+        outcome: 'uncertain',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        clientUuid: clientUuid || null,
+        inboundId,
+        statusCode: panelReadErr?.statusCode === 409 ? 409 : 503,
+        code: panelReadErr?.code || 'RECONCILIATION_REQUIRED',
+        error: panelReadErr?.message || '3X-UI panel unavailable during trial reconciliation.',
+        xuiUncertain: true,
+        markLockUncertain: true,
+        beforeExternalWrite: false,
+      };
+    }
+
+    let parsedSettings: any = null;
+    if (liveInbound && typeof liveInbound === 'object' && Number(liveInbound.id) === inboundId) {
+      if (typeof liveInbound.settings === 'string') {
+        try {
+          parsedSettings = JSON.parse(liveInbound.settings);
+        } catch {
+          parsedSettings = null;
+        }
+      } else if (liveInbound.settings && typeof liveInbound.settings === 'object') {
+        parsedSettings = liveInbound.settings;
+      }
+    }
+
+    if (!parsedSettings || !Array.isArray(parsedSettings.clients)) {
+      await finalizeLock('uncertain', clientUuid || null, 'Incomplete or invalid 3X-UI inbound payload during trial reconciliation');
+      return {
+        outcome: 'uncertain',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        clientUuid: clientUuid || null,
+        inboundId,
+        statusCode: 503,
+        code: 'INCOMPLETE_PANEL_RESPONSE',
+        error: '3X-UI panel returned an incomplete inbound payload during trial reconciliation.',
+        xuiUncertain: true,
+        markLockUncertain: true,
+        beforeExternalWrite: false,
+      };
+    }
+
+    const liveClients: any[] = parsedSettings.clients;
+    const matchedClient = clientUuid
+      ? liveClients.find((c: any) => String(c.id || '').trim().toLowerCase() === clientUuid.toLowerCase())
+      : null;
+
+    const expectedTotalBytes = Number(grantRow?.added_quota_bytes || 1 * 1024 * 1024 * 1024);
+    const expectedGrantedExpiryMs = Number(
+      grantRow?.granted_expiry_ms || (order.expiry_date ? new Date(order.expiry_date).getTime() : 0)
+    );
+    const previousExpiryMs = Number(grantRow?.previous_expiry_ms || 0);
+    const previousTotalBytes = Number(grantRow?.previous_total_bytes || 0);
+    const previousEnable = grantRow?.previous_enable !== undefined ? Boolean(grantRow.previous_enable) : null;
+    const isExtendedTrialClient = Boolean(
+      previousExpiryMs > 0 ||
+      (existingAcc && String(existingAcc.order_id || '') !== String(order.id)) ||
+      (existingTrialConfig && String(existingTrialConfig.order_id || '') !== String(order.id))
+    );
+
+    if (matchedClient) {
+      if (typeof matchedClient.enable !== 'boolean') {
+        await finalizeLock(
+          'uncertain',
+          clientUuid || null,
+          '3X-UI trial client missing explicit boolean enable state during reconciliation'
+        );
+        return {
+          outcome: 'uncertain',
+          orderId: order.order_id || order.id,
+          orderDocId: order.id,
+          clientUuid: clientUuid || null,
+          inboundId,
+          statusCode: 409,
+          code: 'INCOMPLETE_PANEL_RESPONSE',
+          error: '3X-UI trial client is missing explicit boolean enable state; reconciliation required.',
+          xuiUncertain: true,
+          markLockUncertain: true,
+          beforeExternalWrite: false,
+        };
+      }
+      let liveExpiryMs: number;
+      try {
+        liveExpiryMs = normalizeAuthoritativeExpiryMs(matchedClient.expiryTime, {
+          allowZero: true,
+          context: 'reconcileTrialOrderProvisioning live panel expiryTime',
+        });
+      } catch (liveExpErr: any) {
+        await finalizeLock(
+          'uncertain',
+          clientUuid || null,
+          `Invalid live 3X-UI trial expiryTime (${String(matchedClient.expiryTime)}): ${liveExpErr?.message || liveExpErr}`
+        );
+        return {
+          outcome: 'uncertain',
+          orderId: order.order_id || order.id,
+          orderDocId: order.id,
+          clientUuid: clientUuid || null,
+          inboundId,
+          statusCode: 409,
+          code: 'INCOMPLETE_PANEL_RESPONSE',
+          error: '3X-UI trial client has invalid or missing expiryTime; reconciliation required.',
+          xuiUncertain: true,
+          markLockUncertain: true,
+          beforeExternalWrite: false,
+        };
+      }
+      const liveEnable = matchedClient.enable;
+      const liveTotalGb = Number(matchedClient.totalGB ?? -1);
+
+      const matchesExpectedExpiry =
+        expectedGrantedExpiryMs > 0
+          ? Math.abs(liveExpiryMs - expectedGrantedExpiryMs) <= 1000 &&
+            (previousExpiryMs <= 0 ||
+              expectedGrantedExpiryMs === previousExpiryMs ||
+              liveExpiryMs !== previousExpiryMs)
+          : !isExtendedTrialClient && liveExpiryMs > new Date(order.created_at || 0).getTime();
+
+      const entitlementApplied =
+        liveEnable &&
+        liveTotalGb === expectedTotalBytes &&
+        matchesExpectedExpiry;
+
+      if (entitlementApplied) {
+        const finalExpiryMs = normalizeAuthoritativeExpiryMs(liveExpiryMs, {
+          allowZero: false,
+          context: 'reconcileTrialOrderProvisioning finalExpiryMs',
+        });
+        const finalExpiryIso = new Date(finalExpiryMs).toISOString();
+        const verifiedLiveEnable = matchedClient.enable;
+        const resolvedRemark = String(matchedClient.email || grantRow?.remark || order.email || `Trial-${order.order_id || order.id}`).trim();
+        const resolvedSubId = String(matchedClient.subId || grantRow?.sub_id || existingTrialConfig?.sub_id || '').trim();
+        const address = template?.address || '';
+        const sni = template?.sni || '';
+        const vlessUrl = buildVlessLink(liveInbound, address, sni, clientUuid, resolvedRemark);
+        const nowIso = new Date().toISOString();
+        const accountEmail = String(order.email || grantRow?.user_email || '').trim();
+
+        let vpnAccountId = existingAcc?.id || '';
+        const accPayload: any = {
+          user_id: validUserId,
+          order_id: order.id,
+          email: accountEmail,
+          remark: resolvedRemark,
+          uuid: clientUuid,
+          vless_url: vlessUrl,
+          expiry_time: finalExpiryMs,
+          expiry_date: finalExpiryIso,
+          status: verifiedLiveEnable === false ? 'disabled' : 'active',
+          ...(typeof verifiedLiveEnable === 'boolean' ? { enable: verifiedLiveEnable } : {}),
+          is_trial: true,
+          data_limit: '1GB',
+          updated_at: nowIso,
+        };
+
+        if (existingAcc?.id) {
+          const { data: accRows, error: accSyncErr } = await dbClient
+            .from('vpn_accounts')
+            .update(accPayload)
+            .eq('id', existingAcc.id)
+            .select('id');
+          if (accSyncErr) {
+            throw new Error(`Trial reconciliation failed to update vpn_accounts: ${accSyncErr.message || accSyncErr}`);
+          }
+          if (countAffectedDbRows(accRows) !== 1) {
+            throw new Error(
+              `Trial reconciliation vpn_accounts update affected ${countAffectedDbRows(accRows)} row(s) for id=${existingAcc.id}; expected 1.`
+            );
+          }
+        } else {
+          const { data: newAcc, error: accInsertErr } = await dbClient
+            .from('vpn_accounts')
+            .insert({ ...accPayload, created_at: nowIso })
+            .select('id')
+            .maybeSingle();
+          if (accInsertErr) {
+            throw new Error(`Trial reconciliation failed to insert vpn_accounts: ${accInsertErr.message || accInsertErr}`);
+          }
+          if (!newAcc?.id) {
+            throw new Error('Trial reconciliation vpn_accounts insert returned no inserted row ID.');
+          }
+          vpnAccountId = newAcc.id;
+        }
+
+        let cfgToUpdateId = existingTrialConfig?.id || null;
+        if (!cfgToUpdateId) {
+          const { data: cfgByOrder } = await dbClient.from('vpn_configs').select('id').eq('order_id', order.id).maybeSingle();
+          cfgToUpdateId = cfgByOrder?.id || null;
+        }
+        const configPayload: any = {
+          customer_uid: validUserId,
+          order_id: order.id,
+          package_name: packageName,
+          uuid: clientUuid,
+          subscription_url: vlessUrl,
+          vless_url: vlessUrl,
+          inbound_id: inboundId,
+          expiry_date: finalExpiryIso,
+          enabled: verifiedLiveEnable,
+          status: verifiedLiveEnable ? 'active' : 'disabled',
+          is_trial: true,
+          data_limit: '1GB',
+        };
+        if (cfgToUpdateId) {
+          const { data: cfgRows, error: cfgSyncErr } = await dbClient
+            .from('vpn_configs')
+            .update(configPayload)
+            .eq('id', cfgToUpdateId)
+            .select('id');
+          if (cfgSyncErr) {
+            throw new Error(`Trial reconciliation failed to update vpn_configs: ${cfgSyncErr.message || cfgSyncErr}`);
+          }
+          if (countAffectedDbRows(cfgRows) !== 1) {
+            throw new Error(
+              `Trial reconciliation vpn_configs update affected ${countAffectedDbRows(cfgRows)} row(s) for id=${cfgToUpdateId}; expected 1.`
+            );
+          }
+        } else {
+          const { data: cfgUpsRows, error: cfgUpsertErr } = await dbClient
+            .from('vpn_configs')
+            .upsert({ ...configPayload, created_at: nowIso })
+            .select('id');
+          if (cfgUpsertErr) {
+            throw new Error(`Trial reconciliation failed to upsert vpn_configs: ${cfgUpsertErr.message || cfgUpsertErr}`);
+          }
+          if (countAffectedDbRows(cfgUpsRows) < 1) {
+            throw new Error('Trial reconciliation vpn_configs upsert affected 0 rows.');
+          }
+        }
+
+        if (grantRow?.id) {
+          const { data: gRows, error: grantSyncErr } = await dbClient
+            .from('vpn_entitlement_grants')
+            .update({
+              vpn_account_id: vpnAccountId || null,
+              client_uuid: clientUuid,
+              sub_id: resolvedSubId || grantRow.sub_id || null,
+              inbound_id: inboundId,
+              remark: resolvedRemark,
+              provisional: false,
+              status: 'verified',
+              verified_at: nowIso,
+              verified_by: 'Trial Reconciliation',
+              last_error: null,
+              updated_at: nowIso,
+            })
+            .eq('id', grantRow.id)
+            .select('id');
+          if (grantSyncErr) {
+            throw new Error(`Trial reconciliation failed to update vpn_entitlement_grants: ${grantSyncErr.message || grantSyncErr}`);
+          }
+          if (countAffectedDbRows(gRows) !== 1) {
+            throw new Error(
+              `Trial reconciliation vpn_entitlement_grants update affected ${countAffectedDbRows(gRows)} row(s) for id=${grantRow.id}; expected 1.`
+            );
+          }
+        }
+
+        const { data: ordRows, error: ordSyncErr } = await dbClient
+          .from('orders')
+          .update({
+            status: 'completed',
+            payment_status: 'Paid',
+            provisioning_status: 'completed',
+            client_uuid: clientUuid,
+            vless_url: vlessUrl,
+            subscription_url: vlessUrl,
+            expiry_date: finalExpiryIso,
+            is_trial: true,
+            activated_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', order.id)
+          .select('id');
+        if (ordSyncErr) {
+          throw new Error(`Trial reconciliation failed to update orders: ${ordSyncErr.message || ordSyncErr}`);
+        }
+        if (countAffectedDbRows(ordRows) !== 1) {
+          throw new Error(
+            `Trial reconciliation orders update affected ${countAffectedDbRows(ordRows)} row(s) for id=${order.id}; expected 1.`
+          );
+        }
+
+        await finalizeLock('completed', clientUuid);
+        return {
+          outcome: 'reconciled_completed',
+          orderId: order.order_id || order.id,
+          orderDocId: order.id,
+          clientUuid,
+          inboundId,
+          vlessUrl,
+          subscriptionUrl: vlessUrl,
+          expiryDate: finalExpiryIso,
+          beforeExternalWrite: false,
+          xuiUncertain: false,
+        };
+      }
+
+      // Check whether this was an extended trial client whose state remained strictly identical to pre-update snapshot
+      const strictlyUnchangedExtension =
+        isExtendedTrialClient &&
+        previousExpiryMs > 0 &&
+        expectedGrantedExpiryMs > 0 &&
+        Math.abs(expectedGrantedExpiryMs - previousExpiryMs) > 0 &&
+        liveExpiryMs === previousExpiryMs &&
+        liveTotalGb === previousTotalBytes &&
+        (previousEnable === null || liveEnable === previousEnable);
+
+      if (strictlyUnchangedExtension) {
+        const nowIso = new Date().toISOString();
+        if (grantRow?.id) {
+          await dbClient
+            .from('vpn_entitlement_grants')
+            .update({
+              status: 'revoked',
+              revoked_at: nowIso,
+              revoked_by: 'Trial Reconciliation',
+              revoke_reason: 'Confirmed unchanged pre-update client state on live 3X-UI inbound',
+              updated_at: nowIso,
+            })
+            .eq('id', grantRow.id);
+        }
+        await dbClient
+          .from('orders')
+          .update({
+            status: 'cancelled',
+            payment_status: 'Failed',
+            provisioning_status: 'failed',
+            updated_at: nowIso,
+          })
+          .eq('id', order.id)
+          .in('status', ['pending', 'provisioning']);
+        await finalizeLock('failed', clientUuid, 'Confirmed extended trial client remained unchanged on live 3X-UI inbound');
+        return {
+          outcome: 'confirmed_absent',
+          orderId: order.order_id || order.id,
+          orderDocId: order.id,
+          clientUuid,
+          inboundId,
+          beforeExternalWrite: false,
+          xuiUncertain: false,
+        };
+      }
+
+      // Client exists on inbound with ambiguous/partial state
+      await finalizeLock('uncertain', clientUuid, 'Trial client present with ambiguous entitlement state on 3X-UI inbound');
+      return {
+        outcome: 'uncertain',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        clientUuid,
+        inboundId,
+        statusCode: 409,
+        code: 'RECONCILIATION_REQUIRED',
+        error: 'Trial client state on 3X-UI requires manual reconciliation.',
+        xuiUncertain: true,
+        markLockUncertain: true,
+        beforeExternalWrite: false,
+      };
+    }
+
+    // Exact clientUuid was NOT found in liveInbound.clients[]
+    // Only confirm absence if this was NOT expecting a pre-existing active trial client
+    if (isExtendedTrialClient && previousExpiryMs > 0) {
+      await finalizeLock('uncertain', clientUuid, 'Expected pre-existing trial client UUID missing from live inbound during reconciliation');
+      return {
+        outcome: 'uncertain',
+        orderId: order.order_id || order.id,
+        orderDocId: order.id,
+        clientUuid,
+        inboundId,
+        statusCode: 409,
+        code: 'RECONCILIATION_REQUIRED',
+        error: 'Expected pre-existing trial client was not found on live inbound during reconciliation.',
+        xuiUncertain: true,
+        markLockUncertain: true,
+        beforeExternalWrite: false,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    if (grantRow?.id) {
+      await dbClient
+        .from('vpn_entitlement_grants')
+        .update({
+          status: 'revoked',
+          revoked_at: nowIso,
+          revoked_by: 'Trial Reconciliation',
+          revoke_reason: 'Confirmed absent on live 3X-UI inbound during reconciliation',
+          updated_at: nowIso,
+        })
+        .eq('id', grantRow.id);
+    }
+    await dbClient
+      .from('orders')
+      .update({
+        status: 'cancelled',
+        payment_status: 'Failed',
+        provisioning_status: 'failed',
+        updated_at: nowIso,
+      })
+      .eq('id', order.id)
+      .in('status', ['pending', 'provisioning']);
+    await finalizeLock('failed', clientUuid || null, 'Confirmed client UUID absent on live 3X-UI inbound');
+    return {
+      outcome: 'confirmed_absent',
+      orderId: order.order_id || order.id,
+      orderDocId: order.id,
+      clientUuid: clientUuid || null,
+      inboundId,
+      beforeExternalWrite: false,
+      xuiUncertain: false,
+    };
+  } catch (err: any) {
+    await finalizeLock('uncertain', order.client_uuid || null, err?.message || String(err));
+    return {
+      outcome: 'uncertain',
+      orderId: order.order_id || order.id,
+      orderDocId: order.id,
+      clientUuid: order.client_uuid || null,
+      statusCode: err?.statusCode === 409 ? 409 : 503,
+      code: err?.code || 'RECONCILIATION_REQUIRED',
+      error: err?.message || 'Unexpected error during trial reconciliation.',
+      xuiUncertain: true,
+      markLockUncertain: true,
+      beforeExternalWrite: false,
+    };
+  }
+};
+
+function lockFailureIsUncertain(lockRes: DurableLockAcquireResult): boolean {
+  return lockRes.failureKind === 'uncertain_lock' || lockRes.previousStatus === 'uncertain';
+}
 
 export interface RevokeProvisionalOrderClientOptions {
   adminLabel?: string;
@@ -11243,7 +13646,34 @@ export function calculateApprovedRenewalEntitlement(params: {
   nowMs?: number;
 }): RenewalEntitlementCalculationResult {
   const nowMs = params.nowMs ?? Date.now();
-  const prevExpiryMs = Math.max(0, Math.trunc(Number(params.previousExpiryMs) || 0));
+  let prevExpiryMs = -1;
+  try {
+    prevExpiryMs = normalizeAuthoritativeExpiryMs(params.previousExpiryMs, {
+      allowZero: true,
+      context: 'calculateApprovedRenewalEntitlement previousExpiryMs',
+    });
+  } catch (expErr: any) {
+    const parsedTotalFallback = parseVerifiedLiveTotalBytes(params.previousTotalBytes);
+    return {
+      eligible: false,
+      code: 'INVALID_PARAMETERS',
+      reason: `Live 3X-UI client expiry (${String(params.previousExpiryMs)}) is missing or invalid: ${expErr?.message || expErr}`,
+      previousExpiryMs: -1,
+      previousTotalBytes: parsedTotalFallback.valid ? parsedTotalFallback.totalBytes : -1,
+      previousWasUnlimited: parsedTotalFallback.valid && parsedTotalFallback.totalBytes === 0,
+      liveUpBytes: Math.max(0, Math.trunc(Number(params.liveUpBytes) || 0)),
+      liveDownBytes: Math.max(0, Math.trunc(Number(params.liveDownBytes) || 0)),
+      liveUsedBytes:
+        Math.max(0, Math.trunc(Number(params.liveUpBytes) || 0)) +
+        Math.max(0, Math.trunc(Number(params.liveDownBytes) || 0)),
+      addedDurationMonths: Math.max(1, Math.trunc(Number(params.addedDurationMonths) || 1)),
+      addedQuotaBytes: Math.max(0, Math.trunc(Number(params.addedQuotaBytes) || 0)),
+      grantedExpiryMs: -1,
+      grantedTotalBytes: -1,
+      grantedUnlimited: false,
+      grantedDataLimitStr: 'Invalid',
+    };
+  }
   const parsedPrevTotal = parseVerifiedLiveTotalBytes(params.previousTotalBytes);
   const liveUpBytes = Math.max(0, Math.trunc(Number(params.liveUpBytes) || 0));
   const liveDownBytes = Math.max(0, Math.trunc(Number(params.liveDownBytes) || 0));
@@ -11721,6 +14151,47 @@ export async function provisionProvisionalRenewal(
       }
     }
 
+    if (
+      extra.server_verification_sig !== undefined ||
+      extra.server_sig_v !== undefined ||
+      extra.server_sig_scope !== undefined ||
+      extra.quota_verified_by_server === true ||
+      hasServerReservedRenewalKeys(extra)
+    ) {
+      const earlySigCheck = verifyOrderVerificationSignature({
+        entityType: 'renewal',
+        order: renewReq,
+        extra,
+      });
+      if (!earlySigCheck.hasSignature) {
+        renewLockOutcome = 'failed';
+        renewLockError = 'UNVERIFIED_RENEWAL_QUOTA_SIGNATURE';
+        return {
+          success: false,
+          autoRenewed: false,
+          provisional: false,
+          provisioningStatus: 'pending',
+          fallbackToManual: true,
+          blockedReason: 'UNVERIFIED_RENEWAL_QUOTA_SIGNATURE',
+          message:
+            'Renewal metadata claims server verification or server-reserved quota fields without a valid cryptographic signature. Held for manual admin review.',
+        };
+      }
+      if (!earlySigCheck.valid) {
+        renewLockOutcome = 'failed';
+        renewLockError = 'TAMPERED_ORDER_SIGNATURE';
+        return {
+          success: false,
+          autoRenewed: false,
+          provisional: false,
+          provisioningStatus: 'pending',
+          fallbackToManual: true,
+          blockedReason: 'TAMPERED_ORDER_SIGNATURE',
+          message: `Renewal metadata verification signature is invalid (${earlySigCheck.reason || 'SIGNATURE_MISMATCH'}). Held for manual admin review.`,
+        };
+      }
+    }
+
     // Check if already provisionally applied (idempotent retry)
     const { data: existingGrant } = await dbClient
       .from('vpn_entitlement_grants')
@@ -11975,14 +14446,37 @@ export async function provisionProvisionalRenewal(
         const inboundId = Number(matchedInbound.id);
 
         // Extract live 3X-UI expiry, totalGB, and live traffic counters (up, down)
-        const liveExpiryRaw = Number(matchedClient.expiryTime || 0);
+        let liveExpiryRaw: number;
+        try {
+          liveExpiryRaw = normalizeAuthoritativeExpiryMs(matchedClient.expiryTime, {
+            allowZero: true,
+            context: 'provisionProvisionalRenewal live panel expiryTime',
+          });
+        } catch (liveExpErr: any) {
+          return {
+            success: false,
+            autoRenewed: false,
+            provisional: false,
+            provisioningStatus: 'pending',
+            fallbackToManual: true,
+            blockedReason: 'invalid_live_expiry',
+            message: `Live 3X-UI client expiry is invalid (${liveExpErr?.message || liveExpErr}). Held for manual admin review.`,
+          };
+        }
         const liveExpiryMs =
-          liveExpiryRaw > 0 && liveExpiryRaw < 10_000_000_000 ? liveExpiryRaw * 1000 : Math.max(0, Math.trunc(liveExpiryRaw));
+          liveExpiryRaw > 0 && liveExpiryRaw < 10_000_000_000 ? liveExpiryRaw * 1000 : liveExpiryRaw;
 
         let dbExpiryMs = 0;
-        if (vpnAccount.expiry_time && Number(vpnAccount.expiry_time) > 0) {
-          const rawAccExp = Number(vpnAccount.expiry_time);
-          dbExpiryMs = rawAccExp < 10_000_000_000 ? rawAccExp * 1000 : Math.trunc(rawAccExp);
+        if (
+          vpnAccount.expiry_time !== undefined &&
+          vpnAccount.expiry_time !== null &&
+          String(vpnAccount.expiry_time).trim() !== ''
+        ) {
+          const rawAccExp = normalizeAuthoritativeExpiryMs(vpnAccount.expiry_time, {
+            allowZero: true,
+            context: 'provisionProvisionalRenewal vpn_accounts.expiry_time',
+          });
+          dbExpiryMs = rawAccExp > 0 && rawAccExp < 10_000_000_000 ? rawAccExp * 1000 : rawAccExp;
         } else if (vpnAccount.expiry_date) {
           const parsed = new Date(vpnAccount.expiry_date).getTime();
           if (!Number.isNaN(parsed) && parsed > 0) dbExpiryMs = parsed;
@@ -12076,10 +14570,9 @@ export async function provisionProvisionalRenewal(
         const rawLiveInboundEnable: unknown = matchedInbound.enable;
 
         // Determine requested renewal duration and quota authoritatively (fail-closed on missing/ambiguous/conflicting metadata)
-        const durationMonths = Math.max(
-          1,
-          Math.trunc(Number(extra.durationMonths || renewReq.duration_months || 1) || 1)
-        );
+        const rawRenewDurationMonths =
+          extra.durationMonths ?? extra.duration_months ?? renewReq.duration_months ?? 1;
+        const durationMonths = Number(rawRenewDurationMonths);
         const authoritativeQuota = resolveAuthoritativeRenewalQuota({
           renewRequest: renewReq,
           extraNotes: extra,
@@ -12537,7 +15030,7 @@ export async function provisionProvisionalRenewal(
             : 'Unlimited';
 
         try {
-          const { error: accUpdErr } = await dbClient
+          const { data: accRows, error: accUpdErr } = await dbClient
             .from('vpn_accounts')
             .update({
               expiry_time: calc.grantedExpiryMs,
@@ -12548,14 +15041,20 @@ export async function provisionProvisionalRenewal(
               enable: true,
               updated_at: finalNowIso,
             })
-            .eq('id', vpnAccount.id);
+            .eq('id', vpnAccount.id)
+            .select('id');
 
           if (accUpdErr) {
             throw new Error(`Failed to update vpn_accounts after 3X-UI renewal: ${accUpdErr.message}`);
           }
+          if (countAffectedDbRows(accRows) !== 1) {
+            throw new Error(
+              `vpn_accounts update affected ${countAffectedDbRows(accRows)} row(s) for id=${vpnAccount.id}; expected 1.`
+            );
+          }
 
           if (vpnConfig?.id) {
-            const { error: cfgUpdErr } = await dbClient
+            const { data: cfgRows, error: cfgUpdErr } = await dbClient
               .from('vpn_configs')
               .update({
                 expiry_date: grantedExpiryIso,
@@ -12563,28 +15062,40 @@ export async function provisionProvisionalRenewal(
                 enabled: true,
                 status: 'active',
               })
-              .eq('id', vpnConfig.id);
+              .eq('id', vpnConfig.id)
+              .select('id');
 
             if (cfgUpdErr) {
               throw new Error(`Failed to update vpn_configs after 3X-UI renewal: ${cfgUpdErr.message}`);
             }
+            if (countAffectedDbRows(cfgRows) !== 1) {
+              throw new Error(
+                `vpn_configs update affected ${countAffectedDbRows(cfgRows)} row(s) for id=${vpnConfig.id}; expected 1.`
+              );
+            }
           }
 
           // Update orders.expiry_date while keeping orders.payment_status='Paid' and orders.status='completed'
-          const { error: ordUpdErr } = await dbClient
+          const { data: ordRows, error: ordUpdErr } = await dbClient
             .from('orders')
             .update({
               expiry_date: grantedExpiryIso,
               updated_at: finalNowIso,
             })
-            .eq('id', parentOrder.id);
+            .eq('id', parentOrder.id)
+            .select('id');
 
           if (ordUpdErr) {
             throw new Error(`Failed to update orders.expiry_date after 3X-UI renewal: ${ordUpdErr.message}`);
           }
+          if (countAffectedDbRows(ordRows) !== 1) {
+            throw new Error(
+              `orders update affected ${countAffectedDbRows(ordRows)} row(s) for id=${parentOrder.id}; expected 1.`
+            );
+          }
 
           // Promote vpn_entitlement_grants to 'provisional'
-          const { error: grantPromErr } = await dbClient
+          const { data: grantRows, error: grantPromErr } = await dbClient
             .from('vpn_entitlement_grants')
             .update({
               status: 'provisional',
@@ -12592,10 +15103,16 @@ export async function provisionProvisionalRenewal(
               last_error: null,
               updated_at: finalNowIso,
             })
-            .eq('id', grantRowId);
+            .eq('id', grantRowId)
+            .select('id');
 
           if (grantPromErr) {
             throw new Error(`Failed to promote renewal vpn_entitlement_grants to provisional: ${grantPromErr.message}`);
+          }
+          if (countAffectedDbRows(grantRows) !== 1) {
+            throw new Error(
+              `vpn_entitlement_grants promotion affected ${countAffectedDbRows(grantRows)} row(s) for id=${grantRowId}; expected 1.`
+            );
           }
 
           // Keep renew_requests.status = 'pending' and set renew_requests.provisioning_status = 'provisional'
@@ -12608,7 +15125,7 @@ export async function provisionProvisionalRenewal(
             calculation_mode: calc.mode,
           };
 
-          const { error: reqUpdErr } = await dbClient
+          const { data: reqRows, error: reqUpdErr } = await dbClient
             .from('renew_requests')
             .update({
               status: 'pending',
@@ -12616,10 +15133,17 @@ export async function provisionProvisionalRenewal(
               notes: JSON.stringify(updatedExtra),
               updated_at: finalNowIso,
             })
-            .eq('id', cleanRequestId);
+            .eq('id', cleanRequestId)
+            .eq('status', 'pending')
+            .select('id');
 
           if (reqUpdErr) {
             throw new Error(`Failed to update renew_requests provisioning_status to provisional: ${reqUpdErr.message}`);
+          }
+          if (countAffectedDbRows(reqRows) !== 1) {
+            throw new Error(
+              `renew_requests update affected ${countAffectedDbRows(reqRows)} row(s) for id=${cleanRequestId} (status=pending); expected 1.`
+            );
           }
         } catch (postXuiDbErr: any) {
           const dbErrText = postXuiDbErr?.message || String(postXuiDbErr);
@@ -12631,25 +15155,44 @@ export async function provisionProvisionalRenewal(
           renewLockError = dbErrText;
 
           try {
-            await dbClient
+            const { data: uGrantRows, error: uGrantErr } = await dbClient
               .from('vpn_entitlement_grants')
               .update({
                 status: 'uncertain',
                 last_error: dbErrText,
                 updated_at: new Date().toISOString(),
               })
-              .eq('id', grantRowId);
-          } catch (_e) {}
+              .eq('id', grantRowId)
+              .select('id');
+            if (uGrantErr || countAffectedDbRows(uGrantRows) !== 1) {
+              console.warn(
+                `[AutoRenew] Uncertain grant persistence issue for grant ${grantRowId}:`,
+                uGrantErr?.message || `affected=${countAffectedDbRows(uGrantRows)}`
+              );
+            }
+          } catch (uGrantEx: any) {
+            console.warn('[AutoRenew] Exception persisting uncertain grant state:', uGrantEx?.message || uGrantEx);
+          }
 
           try {
-            await dbClient
+            const { data: uReqRows, error: uReqErr } = await dbClient
               .from('renew_requests')
               .update({
                 provisioning_status: 'uncertain',
                 updated_at: new Date().toISOString(),
               })
-              .eq('id', cleanRequestId);
-          } catch (_e) {}
+              .eq('id', cleanRequestId)
+              .eq('status', 'pending')
+              .select('id');
+            if (uReqErr || countAffectedDbRows(uReqRows) !== 1) {
+              console.warn(
+                `[AutoRenew] Uncertain renew_requests persistence issue for request ${cleanRequestId}:`,
+                uReqErr?.message || `affected=${countAffectedDbRows(uReqRows)}`
+              );
+            }
+          } catch (uReqEx: any) {
+            console.warn('[AutoRenew] Exception persisting uncertain renew_requests state:', uReqEx?.message || uReqEx);
+          }
 
           const postDbFallbackRes: ProvisionProvisionalRenewalResult = {
             success: false,
@@ -12823,9 +15366,24 @@ export async function confirmProvisionalRenewal(
 
   const isUncertainReconciliation = false;
   const clientUuid = String(grantRow.client_uuid || '').trim();
-  const grantedExpiryMs = Number(grantRow.granted_expiry_ms || 0);
-  const grantedTotalBytes = Number(grantRow.granted_total_bytes || 0);
-  const previousExpiryMs = Number(grantRow.previous_expiry_ms || 0);
+  const rawGrantedExpiry =
+    grantRow.granted_expiry_ms !== undefined && grantRow.granted_expiry_ms !== null
+      ? grantRow.granted_expiry_ms
+      : grantRow.after_expiry_ms;
+  const grantedExpiryMs = normalizeAuthoritativeExpiryMs(rawGrantedExpiry, {
+    allowZero: false,
+    context: 'confirmProvisionalRenewal granted_expiry_ms',
+  });
+  const grantedTotalBytes = Number(grantRow.granted_total_bytes ?? grantRow.after_total_gb ?? 0);
+  const previousExpiryMs =
+    grantRow.previous_expiry_ms !== undefined &&
+    grantRow.previous_expiry_ms !== null &&
+    String(grantRow.previous_expiry_ms).trim() !== ''
+      ? normalizeAuthoritativeExpiryMs(grantRow.previous_expiry_ms, {
+          allowZero: true,
+          context: 'confirmProvisionalRenewal previous_expiry_ms',
+        })
+      : 0;
   const snapshot =
     grantRow.pre_renewal_db_snapshot && typeof grantRow.pre_renewal_db_snapshot === 'object'
       ? grantRow.pre_renewal_db_snapshot
@@ -12937,7 +15495,7 @@ export async function confirmProvisionalRenewal(
           ).trim() || 'Unlimited';
 
         if (grantRow.vpn_account_id) {
-          const { error: accSyncErr } = await dbClient
+          const { data: accSyncRows, error: accSyncErr } = await dbClient
             .from('vpn_accounts')
             .update({
               expiry_time: grantedExpiryMs,
@@ -12948,15 +15506,21 @@ export async function confirmProvisionalRenewal(
               enable: true,
               updated_at: nowIso,
             })
-            .eq('id', grantRow.vpn_account_id);
+            .eq('id', grantRow.vpn_account_id)
+            .select('id');
           if (accSyncErr) {
             throw new Error(`Failed to reconcile vpn_accounts for uncertain grant: ${accSyncErr.message}`);
+          }
+          if (countAffectedDbRows(accSyncRows) !== 1) {
+            throw new Error(
+              `Uncertain grant reconciliation vpn_accounts update affected ${countAffectedDbRows(accSyncRows)} row(s) for id=${grantRow.vpn_account_id}; expected 1.`
+            );
           }
         }
 
         const snapCfg = snapshot?.vpn_config;
         if (snapCfg && snapCfg.exists === true && snapCfg.id) {
-          const { error: cfgSyncErr } = await dbClient
+          const { data: cfgSyncRows, error: cfgSyncErr } = await dbClient
             .from('vpn_configs')
             .update({
               expiry_date: newExpiryIso,
@@ -12964,28 +15528,40 @@ export async function confirmProvisionalRenewal(
               enabled: true,
               status: 'active',
             })
-            .eq('id', snapCfg.id);
+            .eq('id', snapCfg.id)
+            .select('id');
           if (cfgSyncErr) {
             throw new Error(`Failed to reconcile vpn_configs for uncertain grant: ${cfgSyncErr.message}`);
+          }
+          if (countAffectedDbRows(cfgSyncRows) !== 1) {
+            throw new Error(
+              `Uncertain grant reconciliation vpn_configs update affected ${countAffectedDbRows(cfgSyncRows)} row(s) for id=${snapCfg.id}; expected 1.`
+            );
           }
         }
 
         if (grantRow.order_id) {
-          const { error: ordSyncErr } = await dbClient
+          const { data: ordSyncRows, error: ordSyncErr } = await dbClient
             .from('orders')
             .update({
               expiry_date: newExpiryIso,
               updated_at: nowIso,
             })
-            .eq('id', grantRow.order_id);
+            .eq('id', grantRow.order_id)
+            .select('id');
           if (ordSyncErr) {
             throw new Error(`Failed to reconcile orders.expiry_date for uncertain grant: ${ordSyncErr.message}`);
+          }
+          if (countAffectedDbRows(ordSyncRows) !== 1) {
+            throw new Error(
+              `Uncertain grant reconciliation orders update affected ${countAffectedDbRows(ordSyncRows)} row(s) for id=${grantRow.order_id}; expected 1.`
+            );
           }
         }
       }
 
       // 1. Mark vpn_entitlement_grants as 'verified'
-      const { error: verifyErr } = await dbClient
+      const { data: verifyRows, error: verifyErr } = await dbClient
         .from('vpn_entitlement_grants')
         .update({
           status: 'verified',
@@ -12994,10 +15570,16 @@ export async function confirmProvisionalRenewal(
           last_error: null,
           updated_at: nowIso,
         })
-        .eq('id', grantRow.id);
+        .eq('id', grantRow.id)
+        .select('id');
 
       if (verifyErr) {
         throw new Error(`Failed to mark renewal entitlement grant verified: ${verifyErr.message}`);
+      }
+      if (countAffectedDbRows(verifyRows) !== 1) {
+        throw new Error(
+          `vpn_entitlement_grants verification affected ${countAffectedDbRows(verifyRows)} row(s) for id=${grantRow.id}; expected 1.`
+        );
       }
 
       // 2. Merge audit fields into renew_requests.notes and mark status='approved', provisioning_status='completed'
@@ -13025,7 +15607,7 @@ export async function confirmProvisionalRenewal(
         ...(isUncertainReconciliation ? { reconciled_from_uncertain: true } : {}),
       };
 
-      const { error: reqUpdErr } = await dbClient
+      const { data: reqUpdRows, error: reqUpdErr } = await dbClient
         .from('renew_requests')
         .update({
           status: 'approved',
@@ -13033,10 +15615,17 @@ export async function confirmProvisionalRenewal(
           notes: JSON.stringify(mergedNotes),
           updated_at: nowIso,
         })
-        .eq('id', cleanRequestId);
+        .eq('id', cleanRequestId)
+        .eq('status', 'pending')
+        .select('id');
 
       if (reqUpdErr) {
         throw new Error(`Failed to mark provisionally renewed request approved: ${reqUpdErr.message}`);
+      }
+      if (countAffectedDbRows(reqUpdRows) !== 1) {
+        throw new Error(
+          `Provisional renewal confirmation affected ${countAffectedDbRows(reqUpdRows)} row(s) for id=${cleanRequestId} (status=pending); expected 1.`
+        );
       }
 
       return {
@@ -13151,10 +15740,16 @@ export async function revokeProvisionalRenewal(
 
   const clientUuid = String(grantRow.client_uuid || '').trim();
   const inboundId = Number(grantRow.inbound_id || 0);
-  const prevExpiryMs = Math.max(0, Math.trunc(Number(grantRow.previous_expiry_ms || 0)));
+  const prevExpiryMs = normalizeAuthoritativeExpiryMs(grantRow.previous_expiry_ms, {
+    allowZero: true,
+    context: 'revokeProvisionalRenewal previous_expiry_ms',
+  });
   const prevTotalBytes = Math.max(0, Math.trunc(Number(grantRow.previous_total_bytes || 0)));
   const prevEnable = grantRow.previous_enable !== false;
-  const grantedExpiryMs = Math.max(0, Math.trunc(Number(grantRow.granted_expiry_ms || 0)));
+  const grantedExpiryMs = normalizeAuthoritativeExpiryMs(grantRow.granted_expiry_ms, {
+    allowZero: false,
+    context: 'revokeProvisionalRenewal granted_expiry_ms',
+  });
   const grantedTotalBytes = Math.max(0, Math.trunc(Number(grantRow.granted_total_bytes || 0)));
   const snapshot = (grantRow.pre_renewal_db_snapshot && typeof grantRow.pre_renewal_db_snapshot === 'object')
     ? grantRow.pre_renewal_db_snapshot
@@ -13518,21 +16113,30 @@ export async function revokeProvisionalRenewal(
             if (canSafelyUpdateGrantRows) {
               const nowIso = new Date().toISOString();
               const errText = err?.message || String(err);
-              await dbClient
+              const { error: ugErr } = await dbClient
                 .from('vpn_entitlement_grants')
                 .update({
                   status: 'uncertain',
                   last_error: errText,
                   updated_at: nowIso,
                 })
-                .eq('id', grantRow.id);
-              await dbClient
+                .eq('id', grantRow.id)
+                .select('id');
+              if (ugErr) {
+                console.warn('[RevokeRenewal] Failed to persist uncertain grant status:', ugErr.message || ugErr);
+              }
+              const { error: urErr } = await dbClient
                 .from('renew_requests')
                 .update({
                   provisioning_status: 'uncertain',
                   updated_at: nowIso,
                 })
-                .eq('id', cleanRequestId);
+                .eq('id', cleanRequestId)
+                .eq('status', 'pending')
+                .select('id');
+              if (urErr) {
+                console.warn('[RevokeRenewal] Failed to persist uncertain renew_requests status:', urErr.message || urErr);
+              }
             }
           }
           throw err;
@@ -13556,21 +16160,30 @@ export async function revokeProvisionalRenewal(
 
         const targetStatus = isUncertainAfterWrite ? 'uncertain' : 'revoke_failed';
         if (canSafelyUpdateGrantRows) {
-          await dbClient
+          const { error: tgErr } = await dbClient
             .from('vpn_entitlement_grants')
             .update({
               status: targetStatus,
               last_error: errText,
               updated_at: nowIso,
             })
-            .eq('id', grantRow.id);
-          await dbClient
+            .eq('id', grantRow.id)
+            .select('id');
+          if (tgErr) {
+            console.warn(`[RevokeRenewal] Failed to persist '${targetStatus}' grant status:`, tgErr.message || tgErr);
+          }
+          const { error: trErr } = await dbClient
             .from('renew_requests')
             .update({
               provisioning_status: targetStatus,
               updated_at: nowIso,
             })
-            .eq('id', cleanRequestId);
+            .eq('id', cleanRequestId)
+            .eq('status', 'pending')
+            .select('id');
+          if (trErr) {
+            console.warn(`[RevokeRenewal] Failed to persist '${targetStatus}' renew_requests status:`, trErr.message || trErr);
+          }
         }
 
         if (isUncertainAfterWrite) {
@@ -13619,7 +16232,8 @@ export async function revokeProvisionalRenewal(
         ).trim() || 'Unlimited';
 
       if (snapAcc.id || grantRow.vpn_account_id) {
-        const { error: accRestoreErr } = await dbClient
+        const targetAccRestoreId = snapAcc.id || grantRow.vpn_account_id;
+        const { data: accRestoreRows, error: accRestoreErr } = await dbClient
           .from('vpn_accounts')
           .update({
             expiry_time: prevExpiryMs,
@@ -13630,14 +16244,20 @@ export async function revokeProvisionalRenewal(
             enable: restoredEnable,
             updated_at: nowIso,
           })
-          .eq('id', snapAcc.id || grantRow.vpn_account_id);
+          .eq('id', targetAccRestoreId)
+          .select('id');
         if (accRestoreErr) {
           throw new Error(`Failed to restore vpn_accounts from pre_renewal_db_snapshot: ${accRestoreErr.message}`);
+        }
+        if (countAffectedDbRows(accRestoreRows) !== 1) {
+          throw new Error(
+            `Provisional renewal rollback vpn_accounts restore affected ${countAffectedDbRows(accRestoreRows)} row(s) for id=${targetAccRestoreId}; expected 1.`
+          );
         }
       }
 
       if (snapCfg.exists === true && snapCfg.id) {
-        await dbClient
+        const { data: cfgRestoreRows, error: cfgRestoreErr } = await dbClient
           .from('vpn_configs')
           .update({
             expiry_date: restoredExpiryIso,
@@ -13645,9 +16265,18 @@ export async function revokeProvisionalRenewal(
             enabled: restoredEnable,
             status: restoredStatus,
           })
-          .eq('id', snapCfg.id);
+          .eq('id', snapCfg.id)
+          .select('id');
+        if (cfgRestoreErr) {
+          throw new Error(`Failed to restore vpn_configs from pre_renewal_db_snapshot: ${cfgRestoreErr.message}`);
+        }
+        if (countAffectedDbRows(cfgRestoreRows) !== 1) {
+          throw new Error(
+            `Provisional renewal rollback vpn_configs restore affected ${countAffectedDbRows(cfgRestoreRows)} row(s) for id=${snapCfg.id}; expected 1.`
+          );
+        }
       } else if (snapCfg.exists !== false) {
-        await dbClient
+        const { error: cfgUuidRestoreErr } = await dbClient
           .from('vpn_configs')
           .update({
             expiry_date: restoredExpiryIso,
@@ -13656,11 +16285,15 @@ export async function revokeProvisionalRenewal(
             status: restoredStatus,
           })
           .eq('uuid', clientUuid);
+        if (cfgUuidRestoreErr) {
+          throw new Error(`Failed to restore vpn_configs by uuid '${clientUuid}': ${cfgUuidRestoreErr.message}`);
+        }
       }
 
       // Restore parent order expiry_date while strictly preserving its paid/completed status!
       if (snapOrd.id || grantRow.order_id) {
-        await dbClient
+        const targetOrdRestoreId = snapOrd.id || grantRow.order_id;
+        const { data: ordRestoreRows, error: ordRestoreErr } = await dbClient
           .from('orders')
           .update({
             expiry_date: snapOrd.expiry_date === null ? null : restoredExpiryIso,
@@ -13669,11 +16302,20 @@ export async function revokeProvisionalRenewal(
             provisioning_status: snapOrd.provisioning_status || 'completed',
             updated_at: nowIso,
           })
-          .eq('id', snapOrd.id || grantRow.order_id);
+          .eq('id', targetOrdRestoreId)
+          .select('id');
+        if (ordRestoreErr) {
+          throw new Error(`Failed to restore parent order '${targetOrdRestoreId}': ${ordRestoreErr.message}`);
+        }
+        if (countAffectedDbRows(ordRestoreRows) !== 1) {
+          throw new Error(
+            `Provisional renewal rollback orders restore affected ${countAffectedDbRows(ordRestoreRows)} row(s) for id=${targetOrdRestoreId}; expected 1.`
+          );
+        }
       }
 
       // Mark renewal grant as 'revoked'
-      const { error: grantRevokeErr } = await dbClient
+      const { data: grantRevRows, error: grantRevokeErr } = await dbClient
         .from('vpn_entitlement_grants')
         .update({
           status: 'revoked',
@@ -13683,24 +16325,36 @@ export async function revokeProvisionalRenewal(
           last_error: null,
           updated_at: nowIso,
         })
-        .eq('id', grantRow.id);
+        .eq('id', grantRow.id)
+        .select('id');
 
       if (grantRevokeErr) {
         throw new Error(`Failed to mark renewal grant revoked: ${grantRevokeErr.message}`);
       }
+      if (countAffectedDbRows(grantRevRows) !== 1) {
+        throw new Error(
+          `Provisional renewal rollback vpn_entitlement_grants update affected ${countAffectedDbRows(grantRevRows)} row(s) for id=${grantRow.id}; expected 1.`
+        );
+      }
 
       // Mark renew_requests as 'rejected' and provisioning_status = 'revoked'
-      const { error: reqRevokeErr } = await dbClient
+      const { data: reqRevRows, error: reqRevokeErr } = await dbClient
         .from('renew_requests')
         .update({
           status: 'rejected',
           provisioning_status: 'revoked',
           updated_at: nowIso,
         })
-        .eq('id', cleanRequestId);
+        .eq('id', cleanRequestId)
+        .select('id');
 
       if (reqRevokeErr) {
         throw new Error(`Failed to mark provisionally renewed request rejected/revoked: ${reqRevokeErr.message}`);
+      }
+      if (countAffectedDbRows(reqRevRows) !== 1) {
+        throw new Error(
+          `Provisional renewal rollback renew_requests update affected ${countAffectedDbRows(reqRevRows)} row(s) for id=${cleanRequestId}; expected 1.`
+        );
       }
 
       return {

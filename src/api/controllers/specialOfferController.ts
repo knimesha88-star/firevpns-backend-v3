@@ -63,6 +63,11 @@ export const validateSpecialOfferPriceHandler = async (req: Request, res: Respon
       packageName,
       category,
       packageType,
+      type,
+      dataLimit,
+      tierId,
+      planId,
+      monthlyQuotaGb,
       duration,
       submittedFinalPrice,
     } = req.body || {};
@@ -78,6 +83,11 @@ export const validateSpecialOfferPriceHandler = async (req: Request, res: Respon
       packageName,
       category,
       packageType,
+      type,
+      dataLimit,
+      tierId,
+      planId,
+      monthlyQuotaGb,
       duration,
     });
 
@@ -102,9 +112,11 @@ export const validateSpecialOfferPriceHandler = async (req: Request, res: Respon
     });
   } catch (error: any) {
     console.error('[SpecialOfferController] Error validating special offer price:', error?.message || error);
+    const errCode = String(error?.code || '');
     res.status(400).json({
       valid: false,
       priceChanged: false,
+      ...(errCode ? { code: errCode } : {}),
       error: error?.message || 'Failed to validate special offer price',
     });
   }

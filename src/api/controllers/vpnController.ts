@@ -7,6 +7,18 @@ import { isUserAdminInDb } from '../middleware/authMiddleware.js';
 import { sendTrialRequestNotification } from '../services/telegramService.js';
 import { createCustomerNotification } from '../services/notificationService.js';
 import { sendTrialApprovedEmail } from '../services/emailService.js';
+import {
+  signOrderVerificationMetadata,
+  verifyAuthoritativeTrialOrder,
+  hasUntrustedOrExplicitTrialIndicators,
+} from '../services/orderIntegrityService.js';
+
+let testXuiOverrides: Partial<typeof xuiService> | null = null;
+export const __setVpnControllerXuiOverridesForTests = (
+  overrides: Partial<typeof xuiService> | null
+): void => {
+  testXuiOverrides = overrides;
+};
 
 export const getMyConfigs = async (req: AuthRequest, res: Response): Promise<void> => {
   const reqStart = Date.now();
@@ -46,7 +58,7 @@ export const getClaimedTrials = async (req: AuthRequest, res: Response): Promise
     }
 
     const db = supabaseAdmin || supabase;
-    const selectCols = 'id, order_id, customer_id, email, package_name, payment_method, status, payment_status';
+    const selectCols = 'id, order_id, customer_id, email, package_name, payment_method, status, payment_status, provisioning_status';
     const cleanEmail = email ? email.trim().toLowerCase() : '';
 
     const [byUidRes, byEmailRes] = await Promise.all([
@@ -95,8 +107,20 @@ export const getClaimedTrials = async (req: AuthRequest, res: Response): Promise
           const pkgName = String(data.package_name || pmJson.packageName || pmJson.package_name || pmJson.plan || '').trim().toLowerCase();
           const tplId = String(data.template_id || pmJson.template_id || pmJson.templateId || '').trim().toLowerCase();
           const status = String(data.status || '').toLowerCase();
+          const provStatus = String(data.provisioning_status || '').toLowerCase();
           const payStatus = String(data.payment_status || '').toLowerCase();
-          const isPending = status === 'pending' || payStatus === 'pending trial approval' || payStatus === 'pending verification' || payStatus === 'pending';
+
+          if (status === 'cancelled' || status === 'canceled' || status === 'rejected') {
+            return;
+          }
+
+          const isPending =
+            status === 'pending' ||
+            status === 'provisioning' ||
+            provStatus === 'uncertain' ||
+            payStatus === 'pending trial approval' ||
+            payStatus === 'pending verification' ||
+            payStatus === 'pending';
 
           if (pkgName) claimedPackages.push(pkgName);
           if (tplId) claimedTemplates.push(tplId);
@@ -104,7 +128,7 @@ export const getClaimedTrials = async (req: AuthRequest, res: Response): Promise
           if (isPending) {
             if (pkgName) pendingPackages.push(pkgName);
             if (tplId) pendingTemplates.push(tplId);
-          } else if (status !== 'rejected') {
+          } else if (status === 'completed' || status === 'active') {
             if (pkgName) approvedPackages.push(pkgName);
             if (tplId) approvedTemplates.push(tplId);
           }
@@ -205,35 +229,207 @@ export const claimTrial = async (req: AuthRequest, res: Response): Promise<void>
     }
 
     line = 195;
-    // 2.5. Before requesting a new trial, check any existing expired provisioning orders for this user and verify via 3X-UI
+    // 2.5. Before requesting a new trial, check any existing expired provisioning orders for this user and verify via 3X-UI,
+    // clean up any forged unsigned pending/provisioning trial rows, and reuse any genuine in-flight server-signed trial for the same package on retry.
+    const trimmedConfigName = (configurationName || `Trial-${matchedTemplate.package_name}`).trim();
+    const finalCustomerName = (customerName || (email ? email.split('@')[0] : 'Customer')).trim();
+    const targetPkgLower = String(matchedTemplate.package_name || matchedTemplate.name || '').trim().toLowerCase();
+    const targetTplLower = String(matchedTemplate.id || '').trim().toLowerCase();
+
+    let reusableAuthorizedTrialOrder: any = null;
+    let reconciledCompletedOrder: { orderId: string; vlessUrl?: string | null; expiryDate?: string | null } | null = null;
+    let unresolvedUncertainTrial: {
+      orderId: string;
+      orderDocId?: string;
+      clientUuid?: string | null;
+      statusCode: number;
+      code: string;
+      error: string;
+      xuiUncertain: boolean;
+      markLockUncertain: boolean;
+    } | null = null;
+
+    const uncertainGrantOrderIds = new Set<string>();
     try {
-      const { data: staleOrders } = await supabase
+      const dbRead = supabaseAdmin || supabase;
+      const { data: uncertainGrants } = await dbRead
+        .from('vpn_entitlement_grants')
+        .select('id, order_id, source_id, client_uuid, status')
+        .eq('user_id', uid)
+        .eq('grant_type', 'new_order')
+        .eq('status', 'uncertain');
+      if (Array.isArray(uncertainGrants)) {
+        for (const ug of uncertainGrants) {
+          if (ug?.order_id) uncertainGrantOrderIds.add(String(ug.order_id));
+          if (ug?.source_id) uncertainGrantOrderIds.add(String(ug.source_id));
+        }
+      }
+    } catch {
+      // Non-fatal if table unavailable in lightweight test mocks
+    }
+
+    const reconcileTrialFn =
+      testXuiOverrides?.reconcileTrialOrderProvisioning || xuiService.reconcileTrialOrderProvisioning;
+
+    try {
+      const { data: existingUserOrders } = await supabase
         .from('orders')
         .select('*')
-        .eq('customer_id', uid)
-        .eq('status', 'provisioning');
+        .eq('customer_id', uid);
 
-      if (staleOrders && staleOrders.length > 0) {
+      if (existingUserOrders && existingUserOrders.length > 0) {
         const now = Date.now();
-        for (const stale of staleOrders) {
+        for (const existingRow of existingUserOrders) {
+          if (existingRow.trial_quota_reset === true) continue;
+
           let pm: any = {};
           try {
-            pm = typeof stale.payment_method === 'string' ? JSON.parse(stale.payment_method) : (stale.payment_method || {});
+            pm =
+              typeof existingRow.payment_method === 'string'
+                ? JSON.parse(existingRow.payment_method)
+                : existingRow.payment_method || {};
           } catch {}
 
-          const startedAt = pm.provisioning_started_at ? new Date(pm.provisioning_started_at).getTime() : new Date(stale.created_at).getTime();
-          const isExpired = (now - startedAt) > (30 * 60 * 1000); // 30 minutes
+          const isTrialRow = hasUntrustedOrExplicitTrialIndicators({
+            order: existingRow,
+            extra: pm,
+          });
+          if (!isTrialRow) continue;
 
-          if (isExpired) {
-            // Requirement 4: Before releasing an expired provisioning reservation, verify the corresponding client in 3X-UI using the existing backend service.
-            // Requirement 3: Never treat a non-empty vless_url alone as proof that a VPN client exists in 3X-UI.
-            const xuiClient = await xuiService.getClientByEmail(stale.email || email);
-            if (xuiClient) {
-              // Client exists in 3X-UI! Complete the order instead of cancelling.
-              await supabase.from('orders').update({ status: 'completed', payment_status: 'Paid' }).eq('order_id', stale.order_id);
-            } else {
-              // Client does NOT exist in 3X-UI. Safe to cancel/fail to release reservation.
-              await supabase.from('orders').update({ status: 'cancelled', payment_status: 'Failed' }).eq('order_id', stale.order_id);
+          const rowStatus = String(existingRow.status || '').trim().toLowerCase();
+          const rowProvStatus = String(existingRow.provisioning_status || '').trim().toLowerCase();
+          const hasUncertainGrant =
+            uncertainGrantOrderIds.has(String(existingRow.id || '')) ||
+            uncertainGrantOrderIds.has(String(existingRow.order_id || ''));
+          const isExplicitlyUncertain = rowProvStatus === 'uncertain' || hasUncertainGrant;
+
+          if ((rowStatus === 'cancelled' || rowStatus === 'canceled' || rowStatus === 'rejected') && !isExplicitlyUncertain) {
+            continue;
+          }
+
+          const rowPkgLower = String(
+            existingRow.package_name || pm.package_name || pm.packageName || pm.plan || ''
+          )
+            .trim()
+            .toLowerCase();
+          const rowTplLower = String(
+            existingRow.template_id || pm.template_id || pm.templateId || ''
+          )
+            .trim()
+            .toLowerCase();
+          const matchesRequestedPackage =
+            (targetPkgLower && rowPkgLower === targetPkgLower) ||
+            (targetTplLower && rowTplLower === targetTplLower);
+
+          if (rowStatus === 'completed' || rowStatus === 'active') {
+            if (matchesRequestedPackage) {
+              res.status(400).json({
+                success: false,
+                error: 'You have already claimed a free trial for this package.',
+              });
+              return;
+            }
+            continue;
+          }
+
+          if (rowStatus === 'pending' || rowStatus === 'provisioning' || isExplicitlyUncertain) {
+            // Verify whether this in-flight trial row carries a genuine server-generated trial signature
+            let isGenuineSignedTrial = false;
+            try {
+              verifyAuthoritativeTrialOrder({
+                entityType: 'order',
+                order: existingRow,
+                extra: pm,
+              });
+              isGenuineSignedTrial = true;
+            } catch {
+              isGenuineSignedTrial = false;
+            }
+
+            if (!isGenuineSignedTrial && !isExplicitlyUncertain && !existingRow.client_uuid) {
+              // Forged or unsigned direct-inserted trial row without UUID/uncertain grant: cancel immediately so it cannot consume eligibility or be provisioned
+              await supabase
+                .from('orders')
+                .update({
+                  status: 'cancelled',
+                  payment_status: 'Failed',
+                  reject_reason: 'Unverified trial order',
+                })
+                .eq('id', existingRow.id);
+              continue;
+            }
+
+            const startedAt = pm.provisioning_started_at
+              ? new Date(pm.provisioning_started_at).getTime()
+              : new Date(existingRow.created_at).getTime();
+            const isStaleProvisioning =
+              rowStatus === 'provisioning' &&
+              Number.isFinite(startedAt) &&
+              now - startedAt > 30 * 60 * 1000;
+
+            const shouldReconcileRow =
+              isExplicitlyUncertain ||
+              Boolean(existingRow.client_uuid) ||
+              (rowStatus === 'provisioning' && (isStaleProvisioning || !matchesRequestedPackage));
+
+            if (shouldReconcileRow) {
+              let reconRes: any = null;
+              try {
+                reconRes = await reconcileTrialFn(String(existingRow.order_id || existingRow.id));
+              } catch (reconErr: any) {
+                reconRes = {
+                  outcome: 'uncertain',
+                  orderId: String(existingRow.order_id || existingRow.id),
+                  orderDocId: String(existingRow.id || ''),
+                  clientUuid: existingRow.client_uuid || null,
+                  statusCode: Number(reconErr?.statusCode) === 503 ? 503 : 409,
+                  code: reconErr?.code || 'RECONCILIATION_REQUIRED',
+                  error: reconErr?.message || 'Unable to verify existing trial reservation against 3X-UI.',
+                  xuiUncertain: true,
+                  markLockUncertain: true,
+                };
+              }
+
+              if (reconRes?.outcome === 'reconciled_completed') {
+                existingRow.status = 'completed';
+                existingRow.vless_url = reconRes.vlessUrl || existingRow.vless_url;
+                if (matchesRequestedPackage && !reconciledCompletedOrder) {
+                  reconciledCompletedOrder = {
+                    orderId: String(existingRow.order_id || existingRow.id),
+                    vlessUrl: reconRes.vlessUrl || existingRow.vless_url || null,
+                    expiryDate: reconRes.expiryDate || existingRow.expiry_date || null,
+                  };
+                }
+                continue;
+              }
+
+              if (reconRes?.outcome === 'confirmed_absent') {
+                existingRow.status = 'cancelled';
+                continue;
+              }
+
+              // Outcome is uncertain (panel unreachable, incomplete response, lock in safety grace/active, or ambiguous state):
+              // Preserve the trial reservation & block additional trial claims while unresolved!
+              if (!unresolvedUncertainTrial || matchesRequestedPackage) {
+                unresolvedUncertainTrial = {
+                  orderId: String(existingRow.order_id || existingRow.id),
+                  orderDocId: String(existingRow.id || ''),
+                  clientUuid: reconRes?.clientUuid || existingRow.client_uuid || null,
+                  statusCode: Number(reconRes?.statusCode) === 503 ? 503 : 409,
+                  code: String(reconRes?.code || 'RECONCILIATION_REQUIRED'),
+                  error: String(
+                    reconRes?.error ||
+                      'A previous free trial activation is awaiting 3X-UI reconciliation. Your reservation has been preserved; please retry shortly.'
+                  ),
+                  xuiUncertain: reconRes?.xuiUncertain !== false,
+                  markLockUncertain: reconRes?.markLockUncertain !== false,
+                };
+              }
+              continue;
+            }
+
+            if (matchesRequestedPackage && !reusableAuthorizedTrialOrder) {
+              reusableAuthorizedTrialOrder = { row: existingRow, pm };
             }
           }
         }
@@ -242,117 +438,350 @@ export const claimTrial = async (req: AuthRequest, res: Response): Promise<void>
       console.warn('[vpnController] Stale provisioning recovery check warning:', recoveryErr);
     }
 
-    // 3. Atomically check 2-trial limit and insert trial order via Supabase RPC function
-    const orderId = `TRIAL-${Math.floor(100000 + Math.random() * 900000)}`;
-    const trimmedConfigName = (configurationName || `Trial-${matchedTemplate.package_name}`).trim();
-    const finalCustomerName = (customerName || (email ? email.split('@')[0] : 'Customer')).trim();
+    if (reconciledCompletedOrder) {
+      const finalReconciledVless = reconciledCompletedOrder.vlessUrl || '';
+      try {
+        await createCustomerNotification({
+          userId: uid,
+          userEmail: email,
+          title: 'Free Trial Activated!',
+          message: 'Your free trial is now active. You can now connect to your VPN. Enjoy your 1 GB allowance for 1 day.',
+          type: 'trial_approved',
+          orderId: reconciledCompletedOrder.orderId,
+          vpnName: matchedTemplate.package_name,
+        });
+      } catch {}
 
-    const notesJson = JSON.stringify({
-      paymentMethod: 'Free Trial',
-      is_trial: true,
-      isTrial: true,
-      trial: true,
-      duration: '1 Day',
-      packageType: '1GB',
-      traffic: '1GB',
-      configurationName: trimmedConfigName,
-      customerName: finalCustomerName,
-      plan: matchedTemplate.package_name,
-      packageName: matchedTemplate.package_name,
-      package_name: matchedTemplate.package_name,
-      templateId: matchedTemplate.id,
-      template_id: matchedTemplate.id,
-      price: 0,
-      requestedAt: new Date().toISOString()
-    });
+      sendTrialApprovedEmail({
+        userEmail: email,
+        customerName: finalCustomerName,
+        trialId: reconciledCompletedOrder.orderId,
+        orderId: reconciledCompletedOrder.orderId,
+        packageName: matchedTemplate.package_name,
+        vlessUrl: finalReconciledVless,
+        expiryDate: reconciledCompletedOrder.expiryDate || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        userId: uid,
+      }).catch(() => {});
 
-    console.log('[vpnController] Calling atomic claim_free_trial RPC function for order:', orderId);
-    const { data: rpcData, error: rpcErr } = await supabase.rpc('claim_free_trial', {
-      p_customer_id: uid,
-      p_order_id: orderId,
-      p_email: email,
-      p_package_name: matchedTemplate.package_name,
-      p_payment_method: JSON.parse(notesJson)
-    });
+      try {
+        await sendTrialRequestNotification({
+          customerName: finalCustomerName,
+          email,
+          packageName: matchedTemplate.package_name,
+          templateName: matchedTemplate.package_name || matchedTemplate.name,
+          trialLimits: '1 GB / 1 Day (24 Hours) [Auto-Activated]',
+          requestTime: new Date().toLocaleString('en-US', { timeZone: 'Asia/Colombo' }),
+          requestId: reconciledCompletedOrder.orderId,
+        });
+      } catch {}
 
-    if (rpcErr || !rpcData || !rpcData.success) {
-      const errText = rpcData?.error || rpcErr?.message || 'You have used all 2 free trials available for your account.';
-      console.warn(`[vpnController] Atomic trial claim rejected at ${file}:${line}:`, errText);
-      res.status(400).json({
-        success: false,
-        error: errText,
-        file,
-        line
+      const { data: userCompletedOrdersRecon } = await supabase
+        .from('orders')
+        .select('id, order_id, payment_method, status, trial_quota_reset')
+        .eq('customer_id', uid)
+        .in('status', ['completed', 'active']);
+      const successfulCountRecon = (userCompletedOrdersRecon || []).filter(
+        (row: any) =>
+          row?.trial_quota_reset !== true &&
+          hasUntrustedOrExplicitTrialIndicators({ order: row })
+      ).length;
+      const remainingTrialsRecon = Math.max(0, 2 - Math.max(1, successfulCountRecon));
+
+      res.json({
+        success: true,
+        reconciled: true,
+        orderId: reconciledCompletedOrder.orderId,
+        status: 'completed',
+        vlessUrl: finalReconciledVless,
+        remainingTrials: remainingTrialsRecon,
+        message: `Free Trial Activated Successfully! You have ${remainingTrialsRecon} of 2 trials remaining.`,
       });
       return;
     }
 
-    // 3.5. Set explicit provisioning lease timestamp in payment_method JSONB and atomically transition status from 'pending' to 'provisioning'
-    console.log(`[vpnController] Fetching newly created trial order ${orderId} for customer ${uid}`);
-    const { data: currentOrder, error: fetchErr } = await supabase
-      .from('orders')
-      .select('payment_method, status, customer_id')
-      .eq('order_id', orderId)
-      .maybeSingle();
-
-    console.log(`[vpnController] Current order lookup result for ${orderId}:`, { currentOrder, fetchErr });
-
-    if (fetchErr || !currentOrder) {
-      console.error(`[vpnController] Failed to fetch trial order ${orderId} (Customer: ${uid}) | DB Error:`, fetchErr);
-      res.status(400).json({ success: false, error: `Order state transition failed: Order not found (DB Error: ${fetchErr?.message || 'Not found'})` });
-      return;
-    }
-
-    if (currentOrder.status !== 'pending') {
-      console.warn(`[vpnController] Order ${orderId} expected 'pending' status but found '${currentOrder.status}'`);
-      res.status(400).json({ success: false, error: `Order is no longer pending (Current status: ${currentOrder.status})` });
-      return;
-    }
-
-    let currentPm: any = {};
-    try {
-      currentPm = typeof currentOrder?.payment_method === 'string' ? JSON.parse(currentOrder.payment_method) : (currentOrder?.payment_method || {});
-    } catch {}
-    currentPm.provisioning_started_at = new Date().toISOString();
-
-    console.log(`[vpnController] Attempting atomic state transition for order ${orderId} (Customer: ${uid}) from 'pending' to 'provisioning'`);
-    const { data: updatedProvisioningOrder, error: provTransErr } = await supabase
-      .from('orders')
-      .update({
+    if (unresolvedUncertainTrial) {
+      res.status(unresolvedUncertainTrial.statusCode).json({
+        success: false,
+        orderId: unresolvedUncertainTrial.orderId,
         status: 'provisioning',
-        payment_method: JSON.stringify(currentPm)
-      })
-      .eq('order_id', orderId)
-      .eq('customer_id', uid)
-      .eq('status', 'pending')
-      .select('order_id, status')
-      .maybeSingle();
-
-    console.log(`[vpnController] Atomic update result for ${orderId}:`, { updatedProvisioningOrder, provTransErr });
-
-    if (provTransErr || !updatedProvisioningOrder) {
-      console.error(`[vpnController] State transition FAILED for order ${orderId} (Customer: ${uid}) | Attempted: pending -> provisioning | DB Error:`, provTransErr);
-      res.status(400).json({
-        success: false,
-        error: `Order state transition failed or order was cleaned up. (Details: ${provTransErr?.message || 'Atomic update matched 0 rows'})`
+        provisioningStatus: 'uncertain',
+        clientUuid: unresolvedUncertainTrial.clientUuid || null,
+        code: unresolvedUncertainTrial.code,
+        xuiUncertain: unresolvedUncertainTrial.xuiUncertain,
+        markLockUncertain: unresolvedUncertainTrial.markLockUncertain,
+        beforeExternalWrite: false,
+        error: unresolvedUncertainTrial.error,
       });
       return;
+    }
+
+    if (uncertainGrantOrderIds.size > 0) {
+      res.status(409).json({
+        success: false,
+        status: 'provisioning',
+        provisioningStatus: 'uncertain',
+        code: 'RECONCILIATION_REQUIRED',
+        xuiUncertain: true,
+        markLockUncertain: true,
+        beforeExternalWrite: false,
+        error: 'An unresolved free trial reservation exists on your account and cannot be superseded while reconciliation is pending.',
+      });
+      return;
+    }
+
+    let orderId = '';
+
+    if (reusableAuthorizedTrialOrder) {
+      // Retry of an existing server-signed trial order for the same package:
+      // Reuse the authorized trial order without calling claim_free_trial again so retries never consume an extra trial slot!
+      orderId = String(reusableAuthorizedTrialOrder.row.order_id);
+      const existingRow = reusableAuthorizedTrialOrder.row;
+      const existingPm = {
+        ...reusableAuthorizedTrialOrder.pm,
+        provisioning_started_at:
+          reusableAuthorizedTrialOrder.pm.provisioning_started_at || new Date().toISOString(),
+      };
+      const reSignedPm = signOrderVerificationMetadata({
+        entityType: 'order',
+        order: {
+          id: existingRow.id,
+          order_doc_id: existingRow.id,
+          order_id: orderId,
+          customer_id: uid,
+          email,
+          package_name: existingRow.package_name || matchedTemplate.package_name,
+          amount: 0,
+        },
+        extra: existingPm,
+      });
+
+      if (String(existingRow.status || '').toLowerCase() === 'pending') {
+        await supabase
+          .from('orders')
+          .update({
+            status: 'provisioning',
+            payment_method: JSON.stringify(reSignedPm),
+          })
+          .eq('order_id', orderId)
+          .eq('customer_id', uid);
+      }
+    } else {
+      // 3. Atomically check 2-trial limit and insert trial order via Supabase RPC function
+      orderId = `TRIAL-${Math.floor(100000 + Math.random() * 900000)}`;
+
+      const initialTrialMeta = {
+        paymentMethod: 'Free Trial',
+        is_trial: true,
+        isTrial: true,
+        trial: true,
+        duration: '1 Day',
+        packageType: '1GB',
+        traffic: '1GB',
+        configurationName: trimmedConfigName,
+        customerName: finalCustomerName,
+        plan: matchedTemplate.package_name,
+        packageName: matchedTemplate.package_name,
+        package_name: matchedTemplate.package_name,
+        templateId: matchedTemplate.id,
+        template_id: matchedTemplate.id,
+        price: 0,
+        original_price: 0,
+        discount_amount: 0,
+        final_price: 0,
+        requestedAt: new Date().toISOString(),
+      };
+
+      console.log('[vpnController] Calling atomic claim_free_trial RPC function for order:', orderId);
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('claim_free_trial', {
+        p_customer_id: uid,
+        p_order_id: orderId,
+        p_email: email,
+        p_package_name: matchedTemplate.package_name,
+        p_payment_method: initialTrialMeta,
+      });
+
+      if (rpcErr || !rpcData || !rpcData.success) {
+        const errText =
+          rpcData?.error ||
+          rpcErr?.message ||
+          'You have used all 2 free trials available for your account.';
+        console.warn(`[vpnController] Atomic trial claim rejected at ${file}:${line}:`, errText);
+        res.status(400).json({
+          success: false,
+          error: errText,
+          file,
+          line,
+        });
+        return;
+      }
+
+      // 3.5. Bind cryptographic server-generated trial authorization signature to the inserted order row and transition status from 'pending' to 'provisioning'
+      console.log(`[vpnController] Fetching newly created trial order ${orderId} for customer ${uid}`);
+      const { data: currentOrder, error: fetchErr } = await supabase
+        .from('orders')
+        .select('id, order_id, email, package_name, amount, payment_method, status, customer_id')
+        .eq('order_id', orderId)
+        .maybeSingle();
+
+      console.log(`[vpnController] Current order lookup result for ${orderId}:`, { currentOrder, fetchErr });
+
+      if (fetchErr || !currentOrder) {
+        console.error(`[vpnController] Failed to fetch trial order ${orderId} (Customer: ${uid}) | DB Error:`, fetchErr);
+        try {
+          await supabase
+            .from('orders')
+            .update({ status: 'cancelled', payment_status: 'Failed' })
+            .eq('order_id', orderId)
+            .eq('customer_id', uid);
+        } catch {}
+        res.status(400).json({
+          success: false,
+          error: `Order state transition failed: Order not found (DB Error: ${fetchErr?.message || 'Not found'})`,
+        });
+        return;
+      }
+
+      if (currentOrder.status !== 'pending') {
+        console.warn(`[vpnController] Order ${orderId} expected 'pending' status but found '${currentOrder.status}'`);
+        res.status(400).json({
+          success: false,
+          error: `Order is no longer pending (Current status: ${currentOrder.status})`,
+        });
+        return;
+      }
+
+      const resolvedDocId = String(currentOrder.id || rpcData?.inserted_id || '').trim();
+      if (!resolvedDocId) {
+        try {
+          await supabase
+            .from('orders')
+            .update({ status: 'cancelled', payment_status: 'Failed' })
+            .eq('order_id', orderId)
+            .eq('customer_id', uid);
+        } catch {}
+        res.status(400).json({
+          success: false,
+          error: 'Order state transition failed: Missing trial order document ID.',
+        });
+        return;
+      }
+
+      let currentPm: any = {};
+      try {
+        currentPm =
+          typeof currentOrder?.payment_method === 'string'
+            ? JSON.parse(currentOrder.payment_method)
+            : currentOrder?.payment_method || {};
+      } catch {}
+
+      const trialExtraToSign = {
+        ...currentPm,
+        order_doc_id: resolvedDocId,
+        order_id: orderId,
+        customer_id: uid,
+        email: String(currentOrder.email || email).trim().toLowerCase(),
+        paymentMethod: 'Free Trial',
+        is_trial: true,
+        isTrial: true,
+        trial: true,
+        trial_verified_by_server: true,
+        duration: '1 Day',
+        packageType: '1GB',
+        traffic: '1GB',
+        configurationName: trimmedConfigName,
+        customerName: finalCustomerName,
+        plan: matchedTemplate.package_name,
+        packageName: matchedTemplate.package_name,
+        package_name: matchedTemplate.package_name,
+        templateId: matchedTemplate.id,
+        template_id: matchedTemplate.id,
+        price: 0,
+        original_price: 0,
+        discount_amount: 0,
+        final_price: 0,
+        provisioning_started_at: new Date().toISOString(),
+      };
+
+      const signedTrialPm = signOrderVerificationMetadata({
+        entityType: 'order',
+        order: {
+          id: resolvedDocId,
+          order_doc_id: resolvedDocId,
+          order_id: orderId,
+          customer_id: uid,
+          email: currentOrder.email || email,
+          package_name: currentOrder.package_name || matchedTemplate.package_name,
+          amount: 0,
+        },
+        extra: trialExtraToSign,
+      });
+
+      console.log(
+        `[vpnController] Attempting atomic state transition for order ${orderId} (Customer: ${uid}) from 'pending' to 'provisioning'`
+      );
+      const { data: updatedProvisioningOrder, error: provTransErr } = await supabase
+        .from('orders')
+        .update({
+          status: 'provisioning',
+          payment_method: JSON.stringify(signedTrialPm),
+        })
+        .eq('order_id', orderId)
+        .eq('customer_id', uid)
+        .eq('status', 'pending')
+        .select('order_id, status')
+        .maybeSingle();
+
+      console.log(`[vpnController] Atomic update result for ${orderId}:`, {
+        updatedProvisioningOrder,
+        provTransErr,
+      });
+
+      if (provTransErr || !updatedProvisioningOrder) {
+        console.error(
+          `[vpnController] State transition FAILED for order ${orderId} (Customer: ${uid}) | Attempted: pending -> provisioning | DB Error:`,
+          provTransErr
+        );
+        try {
+          await supabase
+            .from('orders')
+            .update({ status: 'cancelled', payment_status: 'Failed' })
+            .eq('order_id', orderId)
+            .eq('customer_id', uid)
+            .eq('status', 'pending');
+        } catch {}
+        res.status(400).json({
+          success: false,
+          error: `Order state transition failed or order was cleaned up. (Details: ${provTransErr?.message || 'Atomic update matched 0 rows'})`,
+        });
+        return;
+      }
     }
 
     // 4. Automatically provision through 3X-UI integration
     console.log(`[vpnController] Auto-provisioning trial order ${orderId} via 3X-UI`);
     let provResult: any = null;
+    let provError: any = null;
     try {
-      provResult = await xuiService.provisionOrderClient(orderId);
+      const provisionOrderClientFn = testXuiOverrides?.provisionOrderClient || xuiService.provisionOrderClient;
+      provResult = await provisionOrderClientFn(orderId);
     } catch (provErr: any) {
       console.error(`[vpnController] Free trial auto-provisioning exception for order ${orderId}:`, provErr);
-      provResult = { success: false, error: provErr.message || 'Provisioning exception' };
+      provError = provErr;
+      provResult = {
+        success: false,
+        error: provErr?.message || 'Provisioning exception',
+        statusCode: provErr?.statusCode,
+        code: provErr?.code,
+        xuiUncertain: provErr?.xuiUncertain,
+        markLockUncertain: provErr?.markLockUncertain,
+        beforeExternalWrite: provErr?.beforeExternalWrite,
+      };
     }
 
     // Ensure robust verification of provisioning success (checking 3X-UI result, database vless_url, and vpn accounts/configs)
     const { data: latestOrder } = await supabase
       .from('orders')
-      .select('status, vless_url, client_uuid, id')
+      .select('status, provisioning_status, vless_url, client_uuid, id')
       .eq('order_id', orderId)
       .maybeSingle();
 
@@ -365,23 +794,163 @@ export const claimTrial = async (req: AuthRequest, res: Response): Promise<void>
     if (!vpnAcc && latestOrder?.id) {
       const { data: vpnCfg } = await supabase
         .from('vpn_configs')
-        .select('uuid, vless_link')
+        .select('uuid, vless_url, vless_link')
         .eq('order_id', latestOrder.id)
         .maybeSingle();
       if (vpnCfg) {
-        vpnAcc = { uuid: vpnCfg.uuid, vless_url: vpnCfg.vless_link };
+        vpnAcc = { uuid: vpnCfg.uuid, vless_url: vpnCfg.vless_url || vpnCfg.vless_link };
       }
     }
 
     const hasVless = Boolean(provResult?.vlessUrl || latestOrder?.vless_url || vpnAcc?.vless_url);
-    const isSuccessState = hasVless || provResult?.success || (latestOrder && ['completed', 'active'].includes(latestOrder.status));
+    const latestOrderStatusLower = String(latestOrder?.status || '').trim().toLowerCase();
+    const isSuccessState =
+      provResult?.success === true ||
+      Boolean(
+        latestOrder &&
+          ['completed', 'active'].includes(latestOrderStatusLower) &&
+          hasVless
+      );
 
     if (!isSuccessState) {
-      console.warn(`[vpnController] Trial order ${orderId} provisioning failed or was cancelled. Status: ${latestOrder?.status}`);
-      await supabase.from('orders').update({ status: 'cancelled', payment_status: 'Failed' }).eq('order_id', orderId);
-      res.status(400).json({
+      const dbRead = supabaseAdmin || supabase;
+      let grantRow: any = null;
+      let lockRow: any = null;
+      if (latestOrder?.id) {
+        try {
+          const { data: gRow } = await dbRead
+            .from('vpn_entitlement_grants')
+            .select('id, status, client_uuid')
+            .eq('grant_type', 'new_order')
+            .eq('source_id', String(latestOrder.id))
+            .maybeSingle();
+          grantRow = gRow;
+        } catch {}
+        try {
+          const { data: lRow } = await dbRead
+            .from('provisioning_operations')
+            .select('operation_key, status, client_uuid, error_message')
+            .eq('operation_key', `order:${latestOrder.id}`)
+            .maybeSingle();
+          lockRow = lRow;
+        } catch {}
+      }
+
+      const errMeta = provError || provResult || {};
+      const errCode = String(errMeta.code || '');
+      const latestProvStatus = String(latestOrder?.provisioning_status || '').trim().toLowerCase();
+      const grantStatus = String(grantRow?.status || '').trim().toLowerCase();
+      const lockStatus = String(lockRow?.status || '').trim().toLowerCase();
+
+      const isOperationInProgress =
+        errCode === 'OPERATION_IN_PROGRESS' || errCode === 'LOCK_ACTIVE';
+
+      const hasUncertainSignal = Boolean(
+        errMeta.xuiUncertain === true ||
+          errMeta.markLockUncertain === true ||
+          errCode === 'RECONCILIATION_REQUIRED' ||
+          errCode === 'PANEL_UNAVAILABLE' ||
+          errCode === 'INCOMPLETE_PANEL_RESPONSE' ||
+          latestProvStatus === 'uncertain' ||
+          grantStatus === 'uncertain' ||
+          lockStatus === 'uncertain'
+      );
+
+      const isConfirmedFailure =
+        !isOperationInProgress &&
+        !hasUncertainSignal &&
+        (errMeta.beforeExternalWrite === true || errMeta.xuiUncertain === false);
+
+      if (isOperationInProgress) {
+        console.warn(`[vpnController] Trial order ${orderId} already has an active provisioning operation in progress; preserving reservation.`);
+        res.status(409).json({
+          success: false,
+          orderId,
+          status: latestOrder?.status || 'provisioning',
+          provisioningStatus: latestOrder?.provisioning_status || 'pending',
+          clientUuid: latestOrder?.client_uuid || grantRow?.client_uuid || null,
+          code: 'OPERATION_IN_PROGRESS',
+          xuiUncertain: Boolean(errMeta.xuiUncertain),
+          markLockUncertain: Boolean(errMeta.markLockUncertain),
+          beforeExternalWrite: false,
+          error:
+            errMeta.error ||
+            errMeta.message ||
+            'Trial activation is already in progress. Please wait a moment and retry.',
+        });
+        return;
+      }
+
+      if (isConfirmedFailure) {
+        console.warn(`[vpnController] Trial order ${orderId} confirmed failed cleanly without active panel entitlement. Releasing slot.`);
+        await supabase
+          .from('orders')
+          .update({
+            status: 'cancelled',
+            payment_status: 'Failed',
+            provisioning_status: 'failed',
+          })
+          .eq('order_id', orderId);
+        res.status(400).json({
+          success: false,
+          orderId,
+          status: 'cancelled',
+          beforeExternalWrite: errMeta.beforeExternalWrite === true,
+          xuiUncertain: false,
+          markLockUncertain: false,
+          error: provResult?.error || errMeta.message || 'Provisioning failed before completion. Please try again.',
+        });
+        return;
+      }
+
+      // Uncertain / ambiguous failure (default fail-closed):
+      // NEVER cancel orders, NEVER clear client_uuid, NEVER wipe signed metadata!
+      const rawErrText = String(errMeta.error || errMeta.message || '').toLowerCase();
+      const statusCode =
+        Number(errMeta.statusCode) === 503
+          ? 503
+          : Number(errMeta.statusCode) === 409
+            ? 409
+            : rawErrText.includes('timeout') ||
+                rawErrText.includes('network') ||
+                rawErrText.includes('unavailable') ||
+                rawErrText.includes('econn') ||
+                rawErrText.includes('incomplete') ||
+                rawErrText.includes('502') ||
+                rawErrText.includes('503') ||
+                rawErrText.includes('504')
+              ? 503
+              : 409;
+
+      if (latestOrder && ['pending', 'provisioning'].includes(latestOrderStatusLower)) {
+        try {
+          await supabase
+            .from('orders')
+            .update({
+              status: 'provisioning',
+              provisioning_status: 'uncertain',
+            })
+            .eq('order_id', orderId);
+        } catch {}
+      }
+
+      console.warn(
+        `[vpnController] Trial order ${orderId} provisioning outcome is uncertain (${statusCode}). Reservation, UUID, grant, and lock preserved.`
+      );
+      res.status(statusCode).json({
         success: false,
-        error: provResult?.error || 'Provisioning timed out or order was cancelled. Please try again.',
+        orderId,
+        status: 'provisioning',
+        provisioningStatus: 'uncertain',
+        clientUuid: latestOrder?.client_uuid || grantRow?.client_uuid || lockRow?.client_uuid || null,
+        code: errCode || 'RECONCILIATION_REQUIRED',
+        xuiUncertain: true,
+        markLockUncertain: errMeta.markLockUncertain !== undefined ? Boolean(errMeta.markLockUncertain) : true,
+        beforeExternalWrite: false,
+        error:
+          provResult?.error ||
+          errMeta.message ||
+          'Free trial provisioning outcome could not be confirmed on 3X-UI. Your reservation has been preserved; please retry shortly.',
       });
       return;
     }
@@ -391,6 +960,7 @@ export const claimTrial = async (req: AuthRequest, res: Response): Promise<void>
     await supabase.from('orders').update({
       status: 'completed',
       payment_status: 'Paid',
+      provisioning_status: 'completed',
       vless_url: finalVlessUrl
     }).eq('order_id', orderId);
 
@@ -438,13 +1008,19 @@ export const claimTrial = async (req: AuthRequest, res: Response): Promise<void>
       console.error('[vpnController] Telegram notification error:', tgErr);
     }
 
-    const { count: successfulCount } = await supabase
+    const { data: userCompletedOrders } = await supabase
       .from('orders')
-      .select('*', { count: 'exact', head: true })
+      .select('id, order_id, payment_method, status, trial_quota_reset')
       .eq('customer_id', uid)
       .in('status', ['completed', 'active']);
 
-    const remainingTrials = Math.max(0, 2 - (successfulCount || 1));
+    const successfulCount = (userCompletedOrders || []).filter(
+      (row: any) =>
+        row?.trial_quota_reset !== true &&
+        hasUntrustedOrExplicitTrialIndicators({ order: row })
+    ).length;
+
+    const remainingTrials = Math.max(0, 2 - Math.max(1, successfulCount));
 
     // Success response
     console.log('[vpnController] Free Trial auto-activation completed successfully. Order ID:', orderId);
@@ -452,7 +1028,7 @@ export const claimTrial = async (req: AuthRequest, res: Response): Promise<void>
       success: true,
       orderId: orderId,
       status: 'completed',
-      vlessUrl: provResult.vlessUrl,
+      vlessUrl: finalVlessUrl,
       remainingTrials: remainingTrials,
       message: `Free Trial Activated Successfully! You have ${remainingTrials} of 2 trials remaining.`
     });

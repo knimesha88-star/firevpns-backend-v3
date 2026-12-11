@@ -5,14 +5,23 @@ import { supabase, supabaseAdmin, getAuthenticatedSupabase } from '../../lib/sup
 import {
   PlanPricingConfig,
   StorePackageDefinition,
+  StorePackageTypeLabel,
+  CanonicalTierId,
+  CanonicalTierKey,
   DEFAULT_STORE_PACKAGES,
   getLivePlanPricing,
   getAllAvailablePackages,
   getBaseOriginalPriceWithConfig,
+  getEffectivePackageTierQuotas,
   findCanonicalPackage,
   resolveCanonicalPackageId,
   getAllIdentifiersForPackage,
   normalizeDiscountPackageIds,
+  normalizePlanPricingConfig,
+  resolveAuthoritativeTierFromParams,
+  convertMonthlyGbToSafeBytes,
+  parseSupportedOrderDurationMonths,
+  SupportedOrderDurationMonths,
 } from './discountService.js';
 
 export type SpecialOfferDurationMonths = 3 | 6;
@@ -22,7 +31,7 @@ export interface SpecialOfferPackageBreakdown {
   package_id: string;
   package_name: string;
   category: 'SIM' | 'ROUTER';
-  package_type: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited';
+  package_type: StorePackageTypeLabel;
   monthly_price: number;
   original_total_price: number;
   promotional_price: number;
@@ -171,7 +180,67 @@ function hasRouterAccountHint(text: string): boolean {
 }
 
 function hasFinite100GbHint(text: string): boolean {
-  return /100\s*gb|sim_100/i.test(String(text || ''));
+  return /\b\d+\s*gb\b|sim_(?:50|100|200)|\bsim(?:50|100|200)\b/i.test(String(text || ''));
+}
+
+function isGenericTierCandidate(lowerCand: string): boolean {
+  if (
+    lowerCand === 'sim 50gb' ||
+    lowerCand === 'sim_50' ||
+    lowerCand === 'sim50' ||
+    lowerCand === 'sim 100gb' ||
+    lowerCand === 'sim_100' ||
+    lowerCand === 'sim100' ||
+    lowerCand === 'sim 200gb' ||
+    lowerCand === 'sim_200' ||
+    lowerCand === 'sim200' ||
+    lowerCand === 'sim unlimited' ||
+    lowerCand === 'sim_unlimited' ||
+    lowerCand === 'simunlimited' ||
+    lowerCand === 'router unlimited' ||
+    lowerCand === 'router_unlimited' ||
+    lowerCand === 'routerunlimited'
+  ) {
+    return true;
+  }
+  return /^sim\s+\d+\s*gb$/i.test(lowerCand);
+}
+
+function resolveSimTierFromText(
+  text: string,
+  normPlans: PlanPricingConfig,
+  matchedPkg?: StorePackageDefinition | null
+): 'sim_50' | 'sim_100' | 'sim_200' | 'sim_unlimited' | null {
+  const clean = String(text || '').trim().toLowerCase();
+  if (!clean) return null;
+  if (/\bsim[_\s-]?50(?:\b|gb)/i.test(clean)) return 'sim_50';
+  if (/\bsim[_\s-]?200(?:\b|gb)/i.test(clean)) return 'sim_200';
+  if (/\bsim[_\s-]?100(?:\b|gb)/i.test(clean)) return 'sim_100';
+
+  const pkgQuotas = getEffectivePackageTierQuotas(
+    normPlans,
+    matchedPkg ? { packageId: matchedPkg.id, packageName: matchedPkg.name } : undefined
+  );
+
+  const gbMatch = /\b(\d{1,5})\s*gb\b/i.exec(clean);
+  if (gbMatch) {
+    const gb = Number(gbMatch[1]);
+    if (gb === pkgQuotas.sim50Gb) return 'sim_50';
+    if (gb === pkgQuotas.sim200Gb) return 'sim_200';
+    if (gb === pkgQuotas.sim100Gb) return 'sim_100';
+    if (!pkgQuotas.hasOverrides) {
+      if (gb === 50) return 'sim_50';
+      if (gb === 200) return 'sim_200';
+      if (gb === 100) return 'sim_100';
+    }
+    return null;
+  }
+
+  if (clean.includes('unlimited') || clean.includes('sim_unlimited')) {
+    return 'sim_unlimited';
+  }
+
+  return null;
 }
 
 function resolveAuthoritativePackageCandidate(
@@ -181,14 +250,7 @@ function resolveAuthoritativePackageCandidate(
   const trimmed = String(cand || '').trim();
   if (!trimmed) return null;
   const lowerCand = trimmed.toLowerCase();
-  if (
-    lowerCand === 'sim 100gb' ||
-    lowerCand === 'sim_100' ||
-    lowerCand === 'sim unlimited' ||
-    lowerCand === 'sim_unlimited' ||
-    lowerCand === 'router unlimited' ||
-    lowerCand === 'router_unlimited'
-  ) {
+  if (isGenericTierCandidate(lowerCand)) {
     return null;
   }
 
@@ -229,16 +291,22 @@ export function resolveVpnAccountPackage(
     category?: string | null;
     packageType?: string | null;
   },
-  availablePackages?: StorePackageDefinition[]
+  availablePackages?: StorePackageDefinition[],
+  pricing?: PlanPricingConfig
 ): {
   matchedPackage: StorePackageDefinition | null;
   canonicalPackageId: string;
   canonicalPackageName: string;
   category: 'SIM' | 'ROUTER';
-  packageType: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited';
-  planId: 'sim_100' | 'sim_unlimited' | 'router_unlimited';
+  packageType: StorePackageTypeLabel;
+  planId: CanonicalTierId;
+  tierKey: CanonicalTierKey;
+  dataLimit: string;
+  quotaMode: 'finite' | 'unlimited';
+  monthlyQuotaGb: number | null;
   hasSpecificPackage: boolean;
 } {
+  const normPlans = normalizePlanPricingConfig(pricing);
   const pkgList =
     availablePackages && availablePackages.length > 0 ? availablePackages : DEFAULT_STORE_PACKAGES;
   const candidateStrings = [
@@ -256,14 +324,7 @@ export function resolveVpnAccountPackage(
   for (const cand of candidateStrings) {
     const lowerCand = cand.toLowerCase();
     // Skip generic tier labels when searching for a specific ISP package first
-    if (
-      lowerCand === 'sim 100gb' ||
-      lowerCand === 'sim_100' ||
-      lowerCand === 'sim unlimited' ||
-      lowerCand === 'sim_unlimited' ||
-      lowerCand === 'router unlimited' ||
-      lowerCand === 'router_unlimited'
-    ) {
+    if (isGenericTierCandidate(lowerCand)) {
       continue;
     }
 
@@ -330,6 +391,7 @@ export function resolveVpnAccountPackage(
     category = explicitCategory;
   } else if (
     submittedPlanIdNorm === 'router_unlimited' ||
+    submittedPlanIdNorm === 'routerunlimited' ||
     hasRouterAccountHint([input.packageType, input.planName].map((s) => String(s || '')).join(' '))
   ) {
     category = 'ROUTER';
@@ -337,13 +399,26 @@ export function resolveVpnAccountPackage(
     category = 'SIM';
   }
 
+  const pkgQuotas = getEffectivePackageTierQuotas(
+    normPlans,
+    matchedPackage
+      ? { packageId: matchedPackage.id, packageName: matchedPackage.name }
+      : input.packageId || input.packageName
+      ? { packageId: input.packageId, packageName: input.packageName }
+      : undefined
+  );
+
   // 2. Enforce category-compatible tier (planId & packageType) strictly within resolved category
-  let planId: 'sim_100' | 'sim_unlimited' | 'router_unlimited';
+  let planId: CanonicalTierId;
   if (category === 'ROUTER') {
     planId = 'router_unlimited';
-  } else if (submittedPlanIdNorm === 'sim_100') {
+  } else if (submittedPlanIdNorm === 'sim_50' || submittedPlanIdNorm === 'sim50') {
+    planId = 'sim_50';
+  } else if (submittedPlanIdNorm === 'sim_100' || submittedPlanIdNorm === 'sim100') {
     planId = 'sim_100';
-  } else if (submittedPlanIdNorm === 'sim_unlimited') {
+  } else if (submittedPlanIdNorm === 'sim_200' || submittedPlanIdNorm === 'sim200') {
+    planId = 'sim_200';
+  } else if (submittedPlanIdNorm === 'sim_unlimited' || submittedPlanIdNorm === 'simunlimited') {
     planId = 'sim_unlimited';
   } else {
     const nonRouterTierText = [input.packageType, input.planName, input.dataLimit]
@@ -352,30 +427,57 @@ export function resolveVpnAccountPackage(
       .join(' ')
       .toLowerCase();
 
-    if (hasFinite100GbHint(nonRouterTierText)) {
-      planId = 'sim_100';
-    } else if (
-      nonRouterTierText.includes('unlimited') ||
-      nonRouterTierText.includes('sim_unlimited')
-    ) {
-      planId = 'sim_unlimited';
+    const resolvedFromTierText = resolveSimTierFromText(nonRouterTierText, normPlans, matchedPackage);
+    if (resolvedFromTierText) {
+      planId = resolvedFromTierText;
     } else if (matchedPackage) {
-      planId = matchedPackage.packageType === 'SIM Unlimited' ? 'sim_unlimited' : 'sim_100';
-    } else if (hasFinite100GbHint(accountLevelHint)) {
-      planId = 'sim_100';
-    } else if (accountLevelHint.toLowerCase().includes('unlimited')) {
-      planId = 'sim_unlimited';
+      if (matchedPackage.tierKey === 'simUnlimited') planId = 'sim_unlimited';
+      else if (matchedPackage.tierKey === 'sim200') planId = 'sim_200';
+      else if (matchedPackage.tierKey === 'sim50') planId = 'sim_50';
+      else planId = 'sim_100';
     } else {
-      planId = 'sim_100';
+      const resolvedFromAccountHint = resolveSimTierFromText(accountLevelHint, normPlans, null);
+      planId = resolvedFromAccountHint || 'sim_100';
     }
   }
 
-  const packageType: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited' =
-    planId === 'router_unlimited'
-      ? 'Router Unlimited'
-      : planId === 'sim_unlimited'
-      ? 'SIM Unlimited'
-      : 'SIM 100GB';
+  let tierKey: CanonicalTierKey;
+  let packageType: StorePackageTypeLabel;
+  let dataLimit: string;
+  let quotaMode: 'finite' | 'unlimited';
+  let monthlyQuotaGb: number | null;
+
+  if (planId === 'router_unlimited') {
+    tierKey = 'routerUnlimited';
+    packageType = 'Router Unlimited';
+    dataLimit = 'Unlimited';
+    quotaMode = 'unlimited';
+    monthlyQuotaGb = null;
+  } else if (planId === 'sim_unlimited') {
+    tierKey = 'simUnlimited';
+    packageType = 'SIM Unlimited';
+    dataLimit = 'Unlimited';
+    quotaMode = 'unlimited';
+    monthlyQuotaGb = null;
+  } else if (planId === 'sim_50') {
+    tierKey = 'sim50';
+    monthlyQuotaGb = pkgQuotas.sim50Gb;
+    packageType = `SIM ${pkgQuotas.sim50Gb}GB`;
+    dataLimit = `${pkgQuotas.sim50Gb}GB`;
+    quotaMode = 'finite';
+  } else if (planId === 'sim_200') {
+    tierKey = 'sim200';
+    monthlyQuotaGb = pkgQuotas.sim200Gb;
+    packageType = `SIM ${pkgQuotas.sim200Gb}GB`;
+    dataLimit = `${pkgQuotas.sim200Gb}GB`;
+    quotaMode = 'finite';
+  } else {
+    tierKey = 'sim100';
+    monthlyQuotaGb = pkgQuotas.sim100Gb;
+    packageType = `SIM ${pkgQuotas.sim100Gb}GB`;
+    dataLimit = `${pkgQuotas.sim100Gb}GB`;
+    quotaMode = 'finite';
+  }
 
   return {
     matchedPackage,
@@ -384,6 +486,10 @@ export function resolveVpnAccountPackage(
     category,
     packageType,
     planId,
+    tierKey,
+    dataLimit,
+    quotaMode,
+    monthlyQuotaGb,
     hasSpecificPackage: Boolean(matchedPackage),
   };
 }
@@ -417,7 +523,7 @@ export function specialOfferAppliesToPackage(
     }
   }
 
-  // If the target is only identified by a generic tier (e.g. 'sim_100', 'sim_unlimited', 'router_unlimited')
+  // If the target is only identified by a generic tier (e.g. 'sim_50', 'sim_100', 'sim_200', 'sim_unlimited', 'router_unlimited')
   // and has no specific ISP package, check if the offer covers ALL enabled packages in that category.
   const resolved = resolveVpnAccountPackage(
     {
@@ -467,14 +573,47 @@ export function specialOfferAppliesToPackage(
  */
 export function calculateSpecialOfferPackageBreakdown(
   offer: SpecialOfferRecord,
-  pkg: StorePackageDefinition | { packageId: string; packageName: string; monthlyPrice: number; category?: 'SIM' | 'ROUTER'; packageType?: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited'; templateId?: string },
+  pkg: StorePackageDefinition | { packageId: string; packageName: string; monthlyPrice: number; category?: 'SIM' | 'ROUTER'; packageType?: StorePackageTypeLabel; templateId?: string },
   pricing?: PlanPricingConfig
 ): SpecialOfferPackageBreakdown {
+  const normPlans = normalizePlanPricingConfig(pricing);
   const pkgId = 'id' in pkg ? pkg.id : pkg.packageId;
   const pkgName = 'name' in pkg ? pkg.name : pkg.packageName;
   const category: 'SIM' | 'ROUTER' = pkg.category || 'SIM';
-  const packageType: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited' =
-    pkg.packageType || (category === 'ROUTER' ? 'Router Unlimited' : 'SIM 100GB');
+  const pkgQuotas = getEffectivePackageTierQuotas(normPlans, { packageId: pkgId, packageName: pkgName });
+  const canonicalPkg = findCanonicalPackage(pkgId) || findCanonicalPackage(pkgName);
+  const defaultPkgTierKey: CanonicalTierKey =
+    ('tierKey' in pkg && pkg.tierKey) || canonicalPkg?.tierKey || (category === 'ROUTER' ? 'routerUnlimited' : 'sim100');
+
+  let effectiveTierKey: CanonicalTierKey;
+  if (category === 'ROUTER') {
+    effectiveTierKey = 'routerUnlimited';
+  } else if (pkg.packageType && pkg.packageType !== canonicalPkg?.packageType) {
+    const resolvedTierId = resolveSimTierFromText(pkg.packageType, normPlans, canonicalPkg);
+    effectiveTierKey =
+      resolvedTierId === 'sim_50'
+        ? 'sim50'
+        : resolvedTierId === 'sim_200'
+        ? 'sim200'
+        : resolvedTierId === 'sim_unlimited'
+        ? 'simUnlimited'
+        : resolvedTierId === 'sim_100'
+        ? 'sim100'
+        : defaultPkgTierKey;
+  } else {
+    effectiveTierKey = defaultPkgTierKey;
+  }
+
+  const packageType: StorePackageTypeLabel =
+    category === 'ROUTER' || effectiveTierKey === 'routerUnlimited'
+      ? 'Router Unlimited'
+      : effectiveTierKey === 'simUnlimited'
+      ? 'SIM Unlimited'
+      : effectiveTierKey === 'sim50'
+      ? `SIM ${pkgQuotas.sim50Gb}GB`
+      : effectiveTierKey === 'sim200'
+      ? `SIM ${pkgQuotas.sim200Gb}GB`
+      : `SIM ${pkgQuotas.sim100Gb}GB`;
 
   let monthlyPrice = 0;
   if ('monthlyPrice' in pkg && typeof pkg.monthlyPrice === 'number' && pkg.monthlyPrice > 0) {
@@ -485,6 +624,7 @@ export function calculateSpecialOfferPackageBreakdown(
       packageName: pkgName,
       category,
       packageType,
+      tierId: effectiveTierKey,
       duration: '1 Month',
     });
     monthlyPrice = res.originalPrice;
@@ -1143,7 +1283,13 @@ export async function verifySpecialOfferCheckoutPrice(params: {
   packageName?: string;
   category?: string;
   packageType?: string;
+  type?: string;
+  dataLimit?: string;
+  tierId?: string;
+  planId?: string;
+  monthlyQuotaGb?: number | string | null;
   duration?: string;
+  durationMonths?: unknown;
   customPlans?: PlanPricingConfig;
   customOffers?: SpecialOfferRecord[];
   customPackages?: StorePackageDefinition[];
@@ -1151,6 +1297,14 @@ export async function verifySpecialOfferCheckoutPrice(params: {
   offer: SpecialOfferRecord;
   packageId: string;
   packageName: string;
+  tierId: CanonicalTierId;
+  tierKey: CanonicalTierKey;
+  packageType: StorePackageTypeLabel;
+  dataLimit: string;
+  quotaMode: 'finite' | 'unlimited';
+  monthlyQuotaGb: number | null;
+  totalQuotaGb: number | null;
+  totalQuotaBytes: number;
   durationMonths: SpecialOfferDurationMonths;
   durationLabel: '3 Months' | '6 Months';
   monthlyPrice: number;
@@ -1160,7 +1314,7 @@ export async function verifySpecialOfferCheckoutPrice(params: {
   finalPrice: number;
   plans: PlanPricingConfig;
 }> {
-  const livePlans = params.customPlans || (await getLivePlanPricing(true));
+  const livePlans = normalizePlanPricingConfig(params.customPlans || (await getLivePlanPricing(true)));
   const allOffers = params.customOffers || (await getAllSpecialOffers());
   const availablePackages = params.customPackages || (await getAllAvailablePackages(undefined, false));
 
@@ -1184,15 +1338,15 @@ export async function verifySpecialOfferCheckoutPrice(params: {
     throw new Error(`Special offer "${offer.name}" has expired.`);
   }
 
-  // Validate duration matches offer duration (3 Months or 6 Months)
-  if (params.duration) {
-    const reqDurationNorm = String(params.duration).trim().toLowerCase();
-    const expectedNum = offer.duration_months;
-    if (
-      !reqDurationNorm.includes(String(expectedNum))
-    ) {
+  // Validate duration / durationMonths strictly matches offer duration (3 Months or 6 Months)
+  if (
+    (params.duration !== undefined && params.duration !== null && String(params.duration).trim() !== '') ||
+    (params.durationMonths !== undefined && params.durationMonths !== null && params.durationMonths !== '')
+  ) {
+    const requestedMonths = parseSupportedOrderDurationMonths(params.duration, params.durationMonths);
+    if (requestedMonths !== offer.duration_months) {
       throw new Error(
-        `Invalid duration "${params.duration}" for special offer "${offer.name}". This offer requires a ${offer.duration_months}-month duration.`
+        `Invalid duration "${String(params.duration ?? params.durationMonths)}" for special offer "${offer.name}". This offer requires a ${offer.duration_months}-month duration.`
       );
     }
   }
@@ -1228,26 +1382,51 @@ export async function verifySpecialOfferCheckoutPrice(params: {
 
   // Calculate normal total using the package's current monthly price multiplied by offer duration (3 or 6).
   // Never apply an existing 1-month discount twice.
-  const { originalPrice: monthlyPrice } = getBaseOriginalPriceWithConfig(livePlans, {
+  const baseRes = getBaseOriginalPriceWithConfig(livePlans, {
     packageId: matchedPkg.id,
     packageName: matchedPkg.name,
     category: params.category || matchedPkg.category,
-    packageType: params.packageType || matchedPkg.packageType,
+    packageType: params.packageType,
+    type: params.type,
+    dataLimit: params.dataLimit,
+    tierId: params.tierId,
+    planId: params.planId,
+    monthlyQuotaGb: params.monthlyQuotaGb,
     duration: '1 Month',
+    strictValidation: true,
   });
+  const monthlyPrice = baseRes.originalPrice;
 
   const originalTotalPrice = Math.round(monthlyPrice * offer.duration_months);
-  const promotionalPrice = Math.max(0, Math.round(offer.promotional_price));
+  const promotionalPrice = Math.round(Number(offer.promotional_price));
+  if (!Number.isFinite(promotionalPrice) || promotionalPrice < 1) {
+    throw new Error(`Special offer "${offer.name}" has an invalid promotional price. Minimum price is LKR 1.`);
+  }
   const discountAmount = Math.max(0, originalTotalPrice - promotionalPrice);
   const discountPercentage =
     originalTotalPrice > 0
       ? Math.min(99, Math.max(0, Math.round((discountAmount / originalTotalPrice) * 100)))
       : 0;
 
+  const totalQuotaGb =
+    baseRes.tierInfo.monthlyQuotaGb !== null ? baseRes.tierInfo.monthlyQuotaGb * offer.duration_months : null;
+  const totalQuotaBytes =
+    baseRes.tierInfo.monthlyQuotaGb !== null
+      ? convertMonthlyGbToSafeBytes(baseRes.tierInfo.monthlyQuotaGb, offer.duration_months).totalBytes
+      : 0;
+
   return {
     offer,
     packageId: matchedPkg.id,
     packageName: matchedPkg.name,
+    tierId: baseRes.tierInfo.tierId,
+    tierKey: baseRes.tierInfo.tierKey,
+    packageType: baseRes.tierInfo.packageTypeLabel,
+    dataLimit: baseRes.tierInfo.dataLimitLabel,
+    quotaMode: baseRes.tierInfo.quotaMode,
+    monthlyQuotaGb: baseRes.tierInfo.monthlyQuotaGb,
+    totalQuotaGb,
+    totalQuotaBytes,
     durationMonths: offer.duration_months,
     durationLabel: offer.duration_months === 6 ? '6 Months' : '3 Months',
     monthlyPrice,
@@ -1281,8 +1460,14 @@ function parseOrderPaymentExtraJson(rawPaymentMethod: unknown): Record<string, a
 function resolvePackageTypeCategorySignal(raw?: string | null): 'SIM' | 'ROUTER' | null {
   const val = String(raw || '').trim().toLowerCase();
   if (!val) return null;
-  const hasRouter = hasRouterAccountHint(val) || val === 'router_unlimited';
-  const hasSim = val.includes('sim') || val === 'sim_100' || val === 'sim_unlimited' || hasFinite100GbHint(val);
+  const hasRouter = hasRouterAccountHint(val) || val === 'router_unlimited' || val === 'routerunlimited';
+  const hasSim =
+    val.includes('sim') ||
+    val === 'sim_50' ||
+    val === 'sim_100' ||
+    val === 'sim_200' ||
+    val === 'sim_unlimited' ||
+    hasFinite100GbHint(val);
   if (hasRouter && hasSim) {
     throw new RenewalPackageCategoryConflictError(
       `Conflicting package type category metadata "${raw}".`
@@ -1294,7 +1479,8 @@ function resolvePackageTypeCategorySignal(raw?: string | null): 'SIM' | 'ROUTER'
 }
 
 export async function verifyRenewalCheckoutPrice(params: {
-  durationMonths: number;
+  durationMonths?: unknown;
+  duration?: unknown;
   offerId?: string | null;
   packageId?: string | null;
   packageName?: string | null;
@@ -1302,25 +1488,34 @@ export async function verifyRenewalCheckoutPrice(params: {
   remark?: string | null;
   dataLimit?: string | null;
   planId?: string | null;
+  tierId?: string | null;
   planName?: string | null;
   category?: string | null;
   packageType?: string | null;
+  monthlyQuotaGb?: number | string | null;
   vpnAccountUuid?: string | null;
   vpnAccountId?: string | null;
   dbClient?: any;
   customPlans?: PlanPricingConfig;
+  customPricing?: PlanPricingConfig;
   customOffers?: SpecialOfferRecord[];
   customPackages?: StorePackageDefinition[];
   customDiscounts?: any[];
 }): Promise<{
-  durationMonths: 1 | 3 | 6;
-  durationLabel: '1 Month' | '3 Months' | '6 Months';
+  durationMonths: SupportedOrderDurationMonths;
+  durationLabel: '1 Month' | '2 Months' | '3 Months' | '4 Months' | '6 Months' | '12 Months';
   packageId: string;
   packageName: string;
-  planId: 'sim_100' | 'sim_unlimited' | 'router_unlimited';
+  planId: CanonicalTierId;
+  tierKey: CanonicalTierKey;
   planName: string;
   category: 'SIM' | 'ROUTER';
-  packageType: 'SIM 100GB' | 'SIM Unlimited' | 'Router Unlimited';
+  packageType: StorePackageTypeLabel;
+  dataLimit: string;
+  quotaMode: 'finite' | 'unlimited';
+  monthlyQuotaGb: number | null;
+  totalQuotaGb: number | null;
+  totalQuotaBytes: number;
   monthlyPrice: number;
   originalPrice: number;
   discountAmount: number;
@@ -1331,30 +1526,40 @@ export async function verifyRenewalCheckoutPrice(params: {
   appliedDiscount: any | null;
   plans: PlanPricingConfig;
 }> {
-  const rawDuration = Number(params.durationMonths || 1);
-  if (rawDuration !== 1 && rawDuration !== 3 && rawDuration !== 6) {
-    throw new Error(
-      `Invalid renewal duration (${params.durationMonths} months). Available renewal durations are 1 Month, 3-Month Offer, and 6-Month Offer.`
-    );
-  }
-  const durationMonths = rawDuration as 1 | 3 | 6;
+  const durationMonths = parseSupportedOrderDurationMonths(params.duration, params.durationMonths);
+  const durationLabel = (
+    durationMonths === 1 ? '1 Month' : `${durationMonths} Months`
+  ) as '1 Month' | '2 Months' | '3 Months' | '4 Months' | '6 Months' | '12 Months';
 
-  const [livePlans, availablePackages] = await Promise.all([
-    params.customPlans ? Promise.resolve(params.customPlans) : getLivePlanPricing(true),
+  const effectiveCustomPlans = params.customPlans || params.customPricing;
+  const effectivePlanId = String(params.planId || params.tierId || '').trim() || null;
+
+  const [rawLivePlans, availablePackages] = await Promise.all([
+    effectiveCustomPlans ? Promise.resolve(effectiveCustomPlans) : getLivePlanPricing(true),
     params.customPackages ? Promise.resolve(params.customPackages) : getAllAvailablePackages(undefined, false),
   ]);
+  const livePlans = normalizePlanPricingConfig(rawLivePlans);
 
   // 1. Validate submitted renewal tier & category fields for internal consistency BEFORE combining with account records
-  const submittedPlanIdRaw = String(params.planId || '').trim().toLowerCase();
+  const submittedPlanIdRaw = String(effectivePlanId || '').trim().toLowerCase();
   let submittedPlanIdCategory: 'SIM' | 'ROUTER' | null = null;
   if (submittedPlanIdRaw) {
-    if (submittedPlanIdRaw === 'router_unlimited') {
+    if (submittedPlanIdRaw === 'router_unlimited' || submittedPlanIdRaw === 'routerunlimited') {
       submittedPlanIdCategory = 'ROUTER';
-    } else if (submittedPlanIdRaw === 'sim_100' || submittedPlanIdRaw === 'sim_unlimited') {
+    } else if (
+      submittedPlanIdRaw === 'sim_50' ||
+      submittedPlanIdRaw === 'sim50' ||
+      submittedPlanIdRaw === 'sim_100' ||
+      submittedPlanIdRaw === 'sim100' ||
+      submittedPlanIdRaw === 'sim_200' ||
+      submittedPlanIdRaw === 'sim200' ||
+      submittedPlanIdRaw === 'sim_unlimited' ||
+      submittedPlanIdRaw === 'simunlimited'
+    ) {
       submittedPlanIdCategory = 'SIM';
     } else {
       throw new RenewalPackageCategoryConflictError(
-        `Unsupported or invalid renewal plan tier "${params.planId}".`
+        `Unsupported or invalid renewal plan tier "${effectivePlanId}".`
       );
     }
   }
@@ -1601,12 +1806,26 @@ export async function verifyRenewalCheckoutPrice(params: {
     // 3. Reject any submitted renewal tier / category / package that conflicts with original account category
     for (const subCat of submittedCategories) {
       if (subCat !== dbAuthoritativeCategory) {
+        const effDbQuotas = getEffectivePackageTierQuotas(
+          livePlans,
+          dbMatchedPkg ? { packageId: dbMatchedPkg.id, packageName: dbMatchedPkg.name } : undefined
+        );
         throw new RenewalPackageCategoryConflictError(
           dbAuthoritativeCategory === 'SIM'
-            ? 'Incompatible renewal tier: SIM VPN accounts can only be renewed with SIM 100GB or SIM Unlimited tiers, not Router Unlimited.'
+            ? `Incompatible renewal tier: SIM VPN accounts can only be renewed with SIM finite (${effDbQuotas.sim50Gb}GB / ${effDbQuotas.sim100Gb}GB / ${effDbQuotas.sim200Gb}GB) or SIM Unlimited tiers, not Router Unlimited.`
             : 'Incompatible renewal tier: Router VPN accounts can only be renewed with the Router Unlimited tier, not SIM tiers.'
         );
       }
+    }
+
+    // 4. Reject same-category cross-package spoofing (e.g. submitting hutch_zoom overrides for a dialog_tiktok account)
+    if (dbMatchedPkg && submittedCanonicalPkg && dbMatchedPkg.id !== submittedCanonicalPkg.id) {
+      const pkgMismatchErr: any = new Error(
+        `Submitted renewal package "${submittedCanonicalPkg.name}" does not match the selected VPN account's package "${dbMatchedPkg.name}".`
+      );
+      pkgMismatchErr.statusCode = 400;
+      pkgMismatchErr.code = 'CONFLICTING_RENEWAL_PACKAGE_METADATA';
+      throw pkgMismatchErr;
     }
   } else if (submittedCategories.size === 0) {
     throw new RenewalPackageCategoryConflictError(
@@ -1625,19 +1844,50 @@ export async function verifyRenewalCheckoutPrice(params: {
     );
   }
 
+  const resolvedPkgForValidation = dbMatchedPkg || submittedCanonicalPkg || null;
+
+  // Validate any explicit customer-submitted tier/quota fields against live server pricing & per-package GB configuration
+  if (
+    effectivePlanId ||
+    params.packageType ||
+    params.dataLimit ||
+    (params.monthlyQuotaGb !== undefined && params.monthlyQuotaGb !== null && String(params.monthlyQuotaGb).trim() !== '')
+  ) {
+    resolveAuthoritativeTierFromParams(livePlans, {
+      category: effectiveAuthoritativeCategory,
+      packageType: params.packageType || undefined,
+      type: params.dataLimit || undefined,
+      dataLimit: params.dataLimit || undefined,
+      tierId: effectivePlanId || undefined,
+      planId: effectivePlanId || undefined,
+      monthlyQuotaGb: params.monthlyQuotaGb,
+      matchedPackage: resolvedPkgForValidation,
+      packageId: resolvedPkgForValidation?.id || dbPackageId || params.packageId || undefined,
+      packageName: resolvedPkgForValidation?.name || dbPackageName || params.packageName || undefined,
+      strictValidation: true,
+    });
+  }
+
+  const hasExplicitOfferId = Boolean(params.offerId && String(params.offerId).trim());
+  const preferSubmittedTierFields =
+    Boolean(effectivePlanId) ||
+    !hasExplicitOfferId ||
+    hasFinite100GbHint(String(params.packageType || params.dataLimit || ''));
+
   const resolved = resolveVpnAccountPackage(
     {
       packageId: dbMatchedPkg?.id || dbPackageId || params.packageId,
       packageName: dbMatchedPkg?.name || dbPackageName || params.packageName,
       configName: dbConfigName || params.configName || dbPackageName,
       remark: dbRemark || params.remark,
-      dataLimit: dbDataLimit || params.dataLimit,
-      planId: params.planId,
+      dataLimit: preferSubmittedTierFields ? (params.dataLimit || dbDataLimit) : (dbDataLimit || params.dataLimit),
+      planId: effectivePlanId,
       planName: params.planName,
       category: effectiveAuthoritativeCategory,
-      packageType: dbPackageType || params.packageType,
+      packageType: preferSubmittedTierFields ? (params.packageType || dbPackageType) : (dbPackageType || params.packageType),
     },
-    availablePackages
+    availablePackages,
+    livePlans
   );
 
   if (resolved.category !== effectiveAuthoritativeCategory) {
@@ -1646,41 +1896,68 @@ export async function verifyRenewalCheckoutPrice(params: {
     );
   }
 
-  // 1-Month Standard Renewal: use authoritative 1-month pricing + active 1-month discount (never Special Offers)
-  if (durationMonths === 1) {
+  const totalQuotaGb =
+    resolved.monthlyQuotaGb !== null ? resolved.monthlyQuotaGb * durationMonths : null;
+  const totalQuotaBytes =
+    resolved.monthlyQuotaGb !== null
+      ? convertMonthlyGbToSafeBytes(resolved.monthlyQuotaGb, durationMonths).totalBytes
+      : 0;
+
+  // Standard Multi-Month Renewal (1, 2, 3, 4, 6, or 12 months when offerId is not selected):
+  // Uses authoritative monthly price * months + at most one active single discount (never Special Offers).
+  if (!hasExplicitOfferId) {
     const { calculateVerifiedOrderPrice } = await import('./discountService.js');
-    const verified1Mo = await calculateVerifiedOrderPrice({
+    const verifiedStandard = await calculateVerifiedOrderPrice({
       packageId: resolved.canonicalPackageId,
       packageName: resolved.canonicalPackageName,
       category: resolved.category,
       packageType: resolved.packageType,
-      duration: '1 Month',
+      dataLimit: resolved.dataLimit,
+      tierId: resolved.planId,
+      planId: resolved.planId,
+      monthlyQuotaGb: resolved.monthlyQuotaGb,
+      duration: durationLabel,
+      durationMonths,
       customPlans: livePlans,
       customDiscounts: params.customDiscounts,
+      customPackages: params.customPackages,
     });
 
+    const monthlyPrice = Math.max(1, Math.round(verifiedStandard.originalPrice / durationMonths));
+
     return {
-      durationMonths: 1,
-      durationLabel: '1 Month',
+      durationMonths,
+      durationLabel,
       packageId: resolved.canonicalPackageId,
       packageName: resolved.canonicalPackageName,
       planId: resolved.planId,
+      tierKey: resolved.tierKey,
       planName: resolved.packageType,
       category: resolved.category,
       packageType: resolved.packageType,
-      monthlyPrice: verified1Mo.originalPrice,
-      originalPrice: verified1Mo.originalPrice,
-      discountAmount: verified1Mo.discountAmount,
-      discountPercentage: verified1Mo.discountPercentage,
-      finalPrice: verified1Mo.finalPrice,
+      dataLimit: resolved.dataLimit,
+      quotaMode: resolved.quotaMode,
+      monthlyQuotaGb: resolved.monthlyQuotaGb,
+      totalQuotaGb,
+      totalQuotaBytes,
+      monthlyPrice,
+      originalPrice: verifiedStandard.originalPrice,
+      discountAmount: verifiedStandard.discountAmount,
+      discountPercentage: verifiedStandard.discountPercentage,
+      finalPrice: verifiedStandard.finalPrice,
       isSpecialOffer: false,
       appliedOffer: null,
-      appliedDiscount: verified1Mo.appliedDiscount,
+      appliedDiscount: verifiedStandard.appliedDiscount,
       plans: livePlans,
     };
   }
 
-  // 3-Month or 6-Month Special Offer Renewal
+  // Explicit 3-Month or 6-Month Special Offer Renewal
+  if (durationMonths !== 3 && durationMonths !== 6) {
+    throw new Error(
+      `Invalid special offer renewal duration (${durationMonths} months). Special offers only apply to 3-Month or 6-Month renewals.`
+    );
+  }
   const allOffers = params.customOffers || (await getAllSpecialOffers());
   const nowMs = Date.now();
 
@@ -1766,11 +2043,18 @@ export async function verifyRenewalCheckoutPrice(params: {
     packageName: resolved.canonicalPackageName,
     category: resolved.category,
     packageType: resolved.packageType,
+    dataLimit: resolved.dataLimit,
+    tierId: resolved.planId,
+    planId: resolved.planId,
+    monthlyQuotaGb: resolved.monthlyQuotaGb,
     duration: '1 Month',
   });
 
   const originalTotalPrice = Math.round(monthlyPrice * durationMonths);
-  const promotionalPrice = Math.max(0, Math.round(targetOffer.promotional_price));
+  const promotionalPrice = Math.round(Number(targetOffer.promotional_price));
+  if (!Number.isFinite(promotionalPrice) || promotionalPrice < 1) {
+    throw new Error(`Special offer "${targetOffer.name}" has an invalid promotional price. Minimum price is LKR 1.`);
+  }
   const discountAmount = Math.max(0, originalTotalPrice - promotionalPrice);
   const discountPercentage =
     originalTotalPrice > 0
@@ -1779,13 +2063,19 @@ export async function verifyRenewalCheckoutPrice(params: {
 
   return {
     durationMonths,
-    durationLabel: durationMonths === 6 ? '6 Months' : '3 Months',
+    durationLabel,
     packageId: resolved.canonicalPackageId,
     packageName: resolved.canonicalPackageName,
     planId: resolved.planId,
+    tierKey: resolved.tierKey,
     planName: resolved.packageType,
     category: resolved.category,
     packageType: resolved.packageType,
+    dataLimit: resolved.dataLimit,
+    quotaMode: resolved.quotaMode,
+    monthlyQuotaGb: resolved.monthlyQuotaGb,
+    totalQuotaGb,
+    totalQuotaBytes,
     monthlyPrice,
     originalPrice: originalTotalPrice,
     discountAmount,

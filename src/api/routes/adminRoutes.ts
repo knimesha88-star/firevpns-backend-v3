@@ -49,6 +49,8 @@ import {
   deleteAdminDiscountHandler,
   saveAdminPricingHandler,
   invalidateAdminPricingHandler,
+  getAdminAppSettingsHandler,
+  saveAdminAppSettingsHandler,
 } from '../controllers/discountController.js';
 router.get('/discounts', getAdminDiscountsHandler);
 router.post('/discounts', createAdminDiscountHandler);
@@ -59,6 +61,8 @@ router.patch('/discounts/:id/status', toggleAdminDiscountHandler);
 router.delete('/discounts/:id', deleteAdminDiscountHandler);
 router.post('/pricing', saveAdminPricingHandler);
 router.post('/pricing/invalidate', invalidateAdminPricingHandler);
+router.get('/app-settings', getAdminAppSettingsHandler);
+router.post('/app-settings', saveAdminAppSettingsHandler);
 
 // Special Offers Management routes (Admin only)
 import {

@@ -20,6 +20,11 @@ import {
   getBackendApiTimeoutMs,
   isExtendedTimeoutBackendApiRequest,
 } from '../../../utils/apiTimeoutRoutes.js';
+import { signOrderVerificationMetadata } from '../orderIntegrityService.js';
+
+if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_admin_order_action_fix_key_1234567890';
+}
 
 interface MockLockRow {
   operation_key: string;
@@ -926,6 +931,37 @@ test('B11: Manual order approval and trial approval create new 3X-UI client and 
         status: 'pending',
         payment_status: 'Free Trial',
         provisioning_status: 'pending',
+        payment_method: JSON.stringify(
+          signOrderVerificationMetadata({
+            entityType: 'order',
+            order: {
+              id: trialOrderUuid,
+              order_doc_id: trialOrderUuid,
+              order_id: 'TRIAL-200002-222',
+              customer_id: 'cust-11',
+              email: 'trialuser@example.com',
+              package_name: '1-Day Free Trial',
+              amount: 0,
+            },
+            extra: {
+              order_doc_id: trialOrderUuid,
+              order_id: 'TRIAL-200002-222',
+              customer_id: 'cust-11',
+              email: 'trialuser@example.com',
+              package_name: '1-Day Free Trial',
+              paymentMethod: 'Free Trial',
+              duration: '1 Day',
+              is_trial: true,
+              isTrial: true,
+              trial: true,
+              trial_verified_by_server: true,
+              price: 0,
+              original_price: 0,
+              discount_amount: 0,
+              final_price: 0,
+            },
+          })
+        ),
       },
     ],
   });

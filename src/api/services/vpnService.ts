@@ -203,7 +203,7 @@ export type QuotaClassification = 'unlimited' | 'finite' | 'unknown' | 'invalid'
 const FINITE_QUOTA_UNIT_REGEX =
   /(?:^|\b)(\d+(?:\.\d+)?)\s*(?:kb|mb|gb|tb|gib|mib|tib|bytes?)\b/i;
 const FINITE_PACKAGE_SHORTHAND_REGEX =
-  /\b(?:sim|router)[_\s-]?(?:100|200|500|1000|1tb|50|20|10|5|1)\b|\b(?:100|200|500)\s*g\b/i;
+  /\b(?:sim|router)[_\s-]?\d+(?:\s*(?:gb|g|tb))?\b|\b\d+\s*g\b/i;
 const NEGATIVE_NUMBER_TOKEN_REGEX = /(?:^|[\s:(])-\d/;
 
 export const parsePaymentMethodJsonSafe = (raw: any): Record<string, any> => {
@@ -838,6 +838,9 @@ export const evaluateCustomerTrafficResetEligibility = (
       currentOrder.total_bytes,
       pm.total_bytes,
       pm.quota_bytes,
+      pm.monthly_quota_gb,
+      pm.total_quota_gb,
+      pm.total_quota_bytes,
       pm.limit_gb,
       pm.limitGB,
       pm.data_gb,
